@@ -5,7 +5,11 @@ import {
   BackupTargetType,
   Note,
 } from './types';
-import { exportNoteToFileArtifact } from './exportEngine';
+import {
+  exportNoteToFileArtifact,
+  parseNoteFromMarkdownArtifact,
+} from './exportEngine';
+import { recordNoteVersionAndCompact } from './versioning';
 
 /**
  * Generates or advances a Hybrid Logical Clock (HLC) string (`<wallTimeMs>-<counter>-<deviceId>`)
@@ -373,4 +377,159 @@ export function createBackupProvider(config: BackupTargetConfig): BackupProvider
     return new PersonalPcSyncProvider(config);
   }
   return new PluggableCloudBackupProvider(config);
+}
+
+export interface ExternalMarkdownFileInput {
+  fileName: string;
+  content: string;
+  modifiedAtMs?: number;
+}
+
+export interface HybridMirrorReconcileResult {
+  mergedNotes: Note[];
+  pulledFromJsonCount: number;
+  externalMarkdownUpdatesCount: number;
+  externalMarkdownImportsCount: number;
+  changed: boolean;
+}
+
+/**
+ * Reconciles the local SQLite database with both `.aok.json` and `.md` files inside the `AOKnotes` vault folder.
+ *
+ * How external edits are handled:
+ * 1. `.aok.json` files are merged with SQLite rows via `mergeNotesByHlc(sqliteNotes, jsonFileNotes)`.
+ * 2. `.md` files in `AOKnotes/markdown/` are parsed (frontmatter + body):
+ *    - If an existing note's `.md` file was edited outside the app (in Obsidian, VS Code, Markor, Drive, etc.),
+ *      its content/title differs from the current note while its frontmatter HLC matches the last mirrored snapshot
+ *      (or its filesystem `modifiedAtMs` is newer than `note.updatedAt`).
+ *      -> The external edit is absorbed as a new version (preserving the prior text in `note.versions` via
+ *         `recordNoteVersionAndCompact`), its HLC timestamp is advanced, and both SQLite & `.aok.json` are updated!
+ *    - If a brand-new `.md` file (with or without frontmatter) is placed in the folder, it is imported as a new Note.
+ */
+export function reconcileSqliteWithMirroredFiles(params: {
+  sqliteNotes: Note[];
+  jsonFileNotes: Note[];
+  markdownFiles?: ExternalMarkdownFileInput[];
+  deviceId?: string;
+  now?: number;
+}): HybridMirrorReconcileResult {
+  const now = params.now ?? Date.now();
+  const deviceId = params.deviceId ?? 'mobile-local';
+
+  // Step 1: Merge SQLite notes with lossless `.aok.json` files by HLC
+  const { mergedNotes: afterJsonMerge, pulledCount: pulledFromJsonCount } = mergeNotesByHlc(
+    params.sqliteNotes,
+    params.jsonFileNotes
+  );
+
+  const noteMap = new Map<string, Note>();
+  for (const n of afterJsonMerge) {
+    noteMap.set(n.id, n);
+  }
+
+  let externalMarkdownUpdatesCount = 0;
+  let externalMarkdownImportsCount = 0;
+
+  // Step 2: Check `.md` files for external user edits or newly dropped Markdown files
+  for (const mdFile of params.markdownFiles ?? []) {
+    const parsed = parseNoteFromMarkdownArtifact(mdFile.content, mdFile.fileName);
+    const existing = noteMap.get(parsed.id);
+
+    if (existing) {
+      // Never overwrite an encrypted Safe note with a plaintext Markdown file
+      if (existing.lock.inSafe && existing.lock.isEncryptedAtRest) {
+        continue;
+      }
+
+      const contentChanged = parsed.content !== existing.content;
+      const titleChanged = Boolean(parsed.title && parsed.title !== existing.title);
+      const tagsChanged =
+        parsed.hasFrontmatter &&
+        JSON.stringify(parsed.tags) !== JSON.stringify(existing.tags);
+
+      if (!contentChanged && !titleChanged && !tagsChanged) {
+        continue;
+      }
+
+      // Determine if the Markdown file was modified externally after (or based on) the current SQLite note:
+      // - If frontmatterHlc equals existing.hlcTimestamp, the external editor modified the file that AOKnotes last wrote!
+      // - Or if the file's mtime / frontmatterHlc is newer than existing.updatedAt / existing.hlcTimestamp.
+      const isBasedOnCurrentSnapshot =
+        parsed.frontmatterHlc !== undefined &&
+        parsed.frontmatterHlc >= existing.hlcTimestamp;
+      const isFileMtimeNewer =
+        mdFile.modifiedAtMs !== undefined && mdFile.modifiedAtMs > existing.updatedAt;
+      const isPlainOverride = !parsed.hasFrontmatter && isFileMtimeNewer;
+
+      if (isBasedOnCurrentSnapshot || isFileMtimeNewer || isPlainOverride) {
+        const editTime = Math.max(now, mdFile.modifiedAtMs ?? now, existing.updatedAt + 1);
+        const nextVersions = contentChanged
+          ? recordNoteVersionAndCompact(
+              existing,
+              existing.content,
+              parsed.content,
+              editTime,
+              true
+            )
+          : existing.versions;
+
+        const updatedNote: Note = {
+          ...existing,
+          title: parsed.title || existing.title,
+          content: parsed.content,
+          preview: parsed.content.slice(0, 140),
+          tags: parsed.hasFrontmatter ? parsed.tags : existing.tags,
+          updatedAt: editTime,
+          hlcTimestamp: advanceHlcTimestamp(deviceId, existing.hlcTimestamp, editTime),
+          versions: nextVersions,
+        };
+        noteMap.set(updatedNote.id, updatedNote);
+        externalMarkdownUpdatesCount++;
+      }
+    } else {
+      // Brand new Markdown file added to the AOKnotes folder outside the app!
+      const importTime = mdFile.modifiedAtMs ?? parsed.updatedAt ?? now;
+      const importedNote: Note = {
+        id: parsed.id,
+        title: parsed.title,
+        content: parsed.content,
+        preview: parsed.content.slice(0, 140),
+        color: '#ffffff',
+        pinned: false,
+        tags: parsed.tags,
+        status: 'active',
+        createdAt: importTime,
+        updatedAt: importTime,
+        hlcTimestamp:
+          parsed.frontmatterHlc || advanceHlcTimestamp(deviceId, undefined, importTime),
+        deviceId,
+        lock: {
+          inSafe: false,
+          isEncryptedAtRest: false,
+        },
+        versions: [],
+      };
+      noteMap.set(importedNote.id, importedNote);
+      externalMarkdownImportsCount++;
+    }
+  }
+
+  const finalNotes = Array.from(noteMap.values()).sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+  });
+
+  const changed =
+    pulledFromJsonCount > 0 ||
+    externalMarkdownUpdatesCount > 0 ||
+    externalMarkdownImportsCount > 0 ||
+    finalNotes.length !== params.sqliteNotes.length;
+
+  return {
+    mergedNotes: finalNotes,
+    pulledFromJsonCount,
+    externalMarkdownUpdatesCount,
+    externalMarkdownImportsCount,
+    changed,
+  };
 }

@@ -12,7 +12,10 @@ import {
   generateLargeNoteBenchmarkContent,
   mergeNotesByHlc,
   moveNoteToSafe,
+  parseNoteFromJsonArtifact,
+  parseNoteFromMarkdownArtifact,
   processSnoozeAndTrashLifecycle,
+  reconcileSqliteWithMirroredFiles,
   reconstructVersionContent,
   recordNoteVersionAndCompact,
   removeNoteFromSafe,
@@ -245,5 +248,65 @@ describe('@aoknotes/core — Exporting & Pluggable Backup / HLC Sync', () => {
 
     const syncRes = await cloudProvider.syncDelta(merged.mergedNotes);
     expect(syncRes.result.pushedCount).toBe(1);
+  });
+
+  it('reconciles external edits made directly to .md or .aok.json files in the AOKnotes folder and preserves version history', () => {
+    const originalNote = createNewNote({
+      id: 'note-ext-1',
+      title: 'Grocery List',
+      content: '- Apples\n- Milk',
+      tags: ['home'],
+      deviceId: 'phone-1',
+      now: 10_000,
+    });
+
+    // 1. Export note to both .aok.json and .md (as the Hybrid File Mirror does)
+    const jsonArtifact = exportNoteToFileArtifact(originalNote, 'json');
+    const mdArtifact = exportNoteToFileArtifact(originalNote, 'md');
+
+    const parsedJson = parseNoteFromJsonArtifact(jsonArtifact.content);
+    expect(parsedJson?.id).toBe('note-ext-1');
+
+    // 2. Simulate user opening the .md file outside the app (e.g. Obsidian / Markor / VS Code)
+    // and editing the body without changing the YAML frontmatter HLC
+    const externallyEditedMd = mdArtifact.content.replace(
+      '- Apples\n- Milk',
+      '- Apples\n- Milk\n- Sourdough Bread (added outside app)'
+    );
+
+    const parsedMd = parseNoteFromMarkdownArtifact(externallyEditedMd, mdArtifact.fileName);
+    expect(parsedMd.id).toBe('note-ext-1');
+    expect(parsedMd.content).toBe('- Apples\n- Milk\n- Sourdough Bread (added outside app)');
+
+    // 3. Also simulate dropping a brand-new plain Markdown file without frontmatter into the AOKnotes folder
+    const brandNewExternalMd = '# Weekend Camping Plan\n\nPack tent, stove, and lantern.';
+
+    const reconciled = reconcileSqliteWithMirroredFiles({
+      sqliteNotes: [originalNote],
+      jsonFileNotes: parsedJson ? [parsedJson] : [],
+      markdownFiles: [
+        { fileName: mdArtifact.fileName, content: externallyEditedMd, modifiedAtMs: 25_000 },
+        { fileName: 'weekend-camping.md', content: brandNewExternalMd, modifiedAtMs: 26_000 },
+      ],
+      deviceId: 'phone-1',
+      now: 30_000,
+    });
+
+    expect(reconciled.changed).toBe(true);
+    expect(reconciled.externalMarkdownUpdatesCount).toBe(1);
+    expect(reconciled.externalMarkdownImportsCount).toBe(1);
+    expect(reconciled.mergedNotes).toHaveLength(2);
+
+    const updatedGrocery = reconciled.mergedNotes.find((n) => n.id === 'note-ext-1')!;
+    expect(updatedGrocery.content).toContain('Sourdough Bread (added outside app)');
+    // Verify the previous in-app text was saved as a compact version delta!
+    expect(updatedGrocery.versions).toHaveLength(1);
+    expect(reconstructVersionContent(updatedGrocery, updatedGrocery.versions[0].id)).toBe(
+      '- Apples\n- Milk'
+    );
+
+    const importedCamping = reconciled.mergedNotes.find((n) => n.id === 'ext-md-weekend-camping')!;
+    expect(importedCamping.title).toBe('Weekend Camping Plan');
+    expect(importedCamping.content).toBe('Pack tent, stove, and lantern.');
   });
 });

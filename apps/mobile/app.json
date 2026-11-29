@@ -1,20 +1,25 @@
 {
   "expo": {
     "name": "AOKnotes",
-    "slug": "aoknotes",
+    "slug": "aoknotes-mobile",
     "version": "1.0.0",
-    "orientation": "portrait",
+    "orientation": "default",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true,
       "bundleIdentifier": "com.aoknotes.mobile",
+      "supportsTablet": true,
       "infoPlist": {
-        "NSFaceIDUsageDescription": "AOKnotes uses FaceID to unlock your encrypted Safe notes."
+        "UIFileSharingEnabled": true,
+        "LSSupportsOpeningDocumentsInPlace": true
       }
     },
     "android": {
-      "package": "com.aoknotes.mobile",
-      "permissions": ["USE_BIOMETRIC", "USE_FINGERPRINT"]
-    }
+      "package": "com.aoknotes.mobile"
+    },
+    "plugins": [
+      "expo-sqlite",
+      "expo-secure-store",
+      "expo-local-authentication"
+    ]
   }
 }
