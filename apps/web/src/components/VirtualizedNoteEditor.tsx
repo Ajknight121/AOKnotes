@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AutosaveController,
@@ -7,14 +7,21 @@ import {
   NOTE_PALETTE_COLORS,
   Note,
   SNOOZE_DELETE_PRESETS,
-  buildDocumentBlocks,
+  buildSeamlessEditorChunks,
   computeDocumentStats,
   exportNoteToFileArtifact,
+  findChunkIndexForOffset,
+  findEditorMatches,
+  formatMatchCountLabel,
   formatNoteForClipboard,
   generateLargeNoteBenchmarkContent,
-  updateDocumentBlock,
+  isSearchQueryActive,
+  splitTextIntoHighlightSegments,
+  updateSeamlessEditorChunk,
 } from '@aoknotes/core';
 import {
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   Download,
@@ -22,6 +29,7 @@ import {
   Laptop,
   Lock,
   Pin,
+  Search,
   Sparkles,
   Timer,
   Trash2,
@@ -31,6 +39,8 @@ import {
 
 interface VirtualizedNoteEditorProps {
   note: Note;
+  initialSearchQuery?: string;
+  initialSearchCaseSensitive?: boolean;
   onUpdateNote: (
     noteId: string,
     updates: {
@@ -53,6 +63,8 @@ interface VirtualizedNoteEditorProps {
 
 export const VirtualizedNoteEditor: React.FC<VirtualizedNoteEditorProps> = ({
   note,
+  initialSearchQuery = '',
+  initialSearchCaseSensitive = false,
   onUpdateNote,
   onClose,
   onOpenVersionHistory,
@@ -63,17 +75,32 @@ export const VirtualizedNoteEditor: React.FC<VirtualizedNoteEditorProps> = ({
   notify,
 }) => {
   const [title, setTitle] = useState(note.title);
-  const [blocks, setBlocks] = useState<DocumentBlock[]>(() => buildDocumentBlocks(note.content));
+  const [blocks, setBlocks] = useState<DocumentBlock[]>(() =>
+    buildSeamlessEditorChunks(note.content)
+  );
   const [fullContent, setFullContent] = useState(note.content);
-  const [activeBlockIdx, setActiveBlockIdx] = useState<number | null>(null);
-  const [editorMode, setEditorMode] = useState<'virtual-blocks' | 'raw-stream'>('virtual-blocks');
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [showSnoozeMenu, setShowSnoozeMenu] = useState(false);
   const [customSnoozeMinutes, setCustomSnoozeMinutes] = useState('5');
   const [tagInput, setTagInput] = useState('');
 
+  // In-editor exact search & jump-to-match state
+  const [showSearchBar, setShowSearchBar] = useState(() =>
+    isSearchQueryActive(initialSearchQuery)
+  );
+  const [editorSearchQuery, setEditorSearchQuery] = useState(initialSearchQuery);
+  const [editorCaseSensitive, setEditorCaseSensitive] = useState(initialSearchCaseSensitive);
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const [jumpSeq, setJumpSeq] = useState(() =>
+    isSearchQueryActive(initialSearchQuery) ? 1 : 0
+  );
+
   const parentScrollRef = useRef<HTMLDivElement | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const editorSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRefs = useRef<Record<number, HTMLTextAreaElement | null>>({});
+  const activeMarkRef = useRef<HTMLElement | null>(null);
 
   // Keep latest callback ref for AutosaveController
   const onUpdateRef = useRef(onUpdateNote);
@@ -95,8 +122,35 @@ export const VirtualizedNoteEditor: React.FC<VirtualizedNoteEditorProps> = ({
   useEffect(() => {
     setTitle(note.title);
     setFullContent(note.content);
-    setBlocks(buildDocumentBlocks(note.content));
+    setBlocks(buildSeamlessEditorChunks(note.content));
   }, [note.id, note.versions.length]);
+
+  // Synchronize incoming search query when opening a note from search results
+  useEffect(() => {
+    setEditorSearchQuery(initialSearchQuery);
+    setEditorCaseSensitive(initialSearchCaseSensitive);
+    if (isSearchQueryActive(initialSearchQuery)) {
+      setShowSearchBar(true);
+      setActiveMatchIndex(0);
+      setJumpSeq((s) => s + 1);
+    }
+  }, [note.id, initialSearchQuery, initialSearchCaseSensitive]);
+
+  // Ctrl+F / Cmd+F shortcut inside the editor
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setShowSearchBar(true);
+        requestAnimationFrame(() => {
+          editorSearchInputRef.current?.focus();
+          editorSearchInputRef.current?.select();
+        });
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   // Flush any pending unsaved edits on unmount OR when leaving/hiding the app/tab
   useEffect(() => {
@@ -134,6 +188,91 @@ export const VirtualizedNoteEditor: React.FC<VirtualizedNoteEditorProps> = ({
     [fullContent, blocks.length]
   );
 
+  const isEditorSearchActive = isSearchQueryActive(editorSearchQuery);
+
+  const editorSearch = useMemo(
+    () => findEditorMatches(title, fullContent, editorSearchQuery, editorCaseSensitive),
+    [title, fullContent, editorSearchQuery, editorCaseSensitive]
+  );
+
+  const clampedMatchIndex =
+    editorSearch.matches.length > 0
+      ? Math.min(activeMatchIndex, editorSearch.matches.length - 1)
+      : 0;
+
+  const activeMatch =
+    editorSearch.matches.length > 0 ? editorSearch.matches[clampedMatchIndex] : null;
+
+  const stepMatch = useCallback(
+    (delta: number) => {
+      if (editorSearch.matches.length === 0) return;
+      setActiveMatchIndex((prev) => {
+        const len = editorSearch.matches.length;
+        return ((prev + delta) % len + len) % len;
+      });
+      setJumpSeq((s) => s + 1);
+    },
+    [editorSearch.matches.length]
+  );
+
+  useEffect(() => {
+    if (jumpSeq === 0 || !activeMatch) return;
+
+    if (activeMatch.field === 'title') {
+      if (parentScrollRef.current) {
+        parentScrollRef.current.scrollTop = 0;
+      }
+      const raf = requestAnimationFrame(() => {
+        const input = titleInputRef.current;
+        if (input && document.activeElement !== editorSearchInputRef.current) {
+          input.focus({ preventScroll: true });
+          input.setSelectionRange(activeMatch.offset, activeMatch.offset + activeMatch.length);
+        }
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+
+    const chunkIdx = findChunkIndexForOffset(blocks, activeMatch.offset);
+    if (chunkIdx < 0) return;
+
+    rowVirtualizer.scrollToIndex(chunkIdx, { align: 'center' });
+
+    let cancelled = false;
+    let attempts = 0;
+
+    const focusAndCenterMatch = () => {
+      if (cancelled) return;
+      const markEl = activeMarkRef.current;
+      const textareaEl = textareaRefs.current[chunkIdx];
+      const targetBlock = blocks[chunkIdx];
+
+      if (markEl) {
+        markEl.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior });
+      }
+
+      if (textareaEl && targetBlock) {
+        const localStart = Math.max(0, activeMatch.offset - targetBlock.charOffset);
+        const localEnd = Math.min(targetBlock.text.length, localStart + activeMatch.length);
+        if (document.activeElement !== editorSearchInputRef.current) {
+          textareaEl.focus({ preventScroll: true });
+          textareaEl.setSelectionRange(localStart, localEnd);
+        }
+        return;
+      }
+
+      if (attempts < 10) {
+        attempts++;
+        setTimeout(focusAndCenterMatch, 35);
+      }
+    };
+
+    const raf = requestAnimationFrame(focusAndCenterMatch);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [jumpSeq, activeMatch, blocks, rowVirtualizer]);
+
   const handleTitleChange = (nextTitle: string) => {
     setTitle(nextTitle);
     setSaveState('saving');
@@ -141,25 +280,18 @@ export const VirtualizedNoteEditor: React.FC<VirtualizedNoteEditorProps> = ({
   };
 
   const handleBlockEdit = (blockIndex: number, nextText: string) => {
-    const updated = updateDocumentBlock(blocks, blockIndex, nextText);
+    const updated = updateSeamlessEditorChunk(blocks, blockIndex, nextText);
     setBlocks(updated.blocks);
     setFullContent(updated.content);
     setSaveState('saving');
     autosaveRef.current?.scheduleSave(note.id, title, updated.content);
   };
 
-  const handleRawContentChange = (nextRaw: string) => {
-    setFullContent(nextRaw);
-    setBlocks(buildDocumentBlocks(nextRaw));
-    setSaveState('saving');
-    autosaveRef.current?.scheduleSave(note.id, title, nextRaw);
-  };
-
   const handleAppendStressTest = (targetChars: number) => {
     const generated = generateLargeNoteBenchmarkContent(targetChars);
     const combined = fullContent ? `${fullContent}\n\n${generated}` : generated;
     setFullContent(combined);
-    setBlocks(buildDocumentBlocks(combined));
+    setBlocks(buildSeamlessEditorChunks(combined));
     setSaveState('saving');
     autosaveRef.current?.scheduleSave(note.id, title, combined);
     autosaveRef.current?.flushNow();
@@ -218,6 +350,7 @@ export const VirtualizedNoteEditor: React.FC<VirtualizedNoteEditorProps> = ({
         {/* Top Header Bar */}
         <div className="editor-header">
           <input
+            ref={titleInputRef}
             type="text"
             className="editor-title-input"
             placeholder="Note title..."
@@ -230,6 +363,23 @@ export const VirtualizedNoteEditor: React.FC<VirtualizedNoteEditorProps> = ({
               <Clock size={13} />
               {saveState === 'saving' ? 'Saving...' : 'Saved locally'}
             </span>
+
+            <button
+              type="button"
+              className={`icon-btn ${showSearchBar ? 'active' : ''}`}
+              title="Find exact text in note (Ctrl+F)"
+              onClick={() => {
+                setShowSearchBar((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    requestAnimationFrame(() => editorSearchInputRef.current?.focus());
+                  }
+                  return next;
+                });
+              }}
+            >
+              <Search size={17} />
+            </button>
 
             <button
               type="button"
@@ -322,133 +472,179 @@ export const VirtualizedNoteEditor: React.FC<VirtualizedNoteEditorProps> = ({
               <Sparkles size={13} />
               +500K Chars Stress Test
             </button>
-
-            <button
-              type="button"
-              className="btn-chip"
-              onClick={() =>
-                setEditorMode((m) => (m === 'virtual-blocks' ? 'raw-stream' : 'virtual-blocks'))
-              }
-            >
-              {editorMode === 'virtual-blocks' ? 'Raw Text View' : 'Virtualized Blocks View'}
-            </button>
           </div>
         </div>
 
-        {/* Virtualized Viewport Container */}
-        {editorMode === 'virtual-blocks' ? (
-          <div ref={parentScrollRef} className="virtual-editor-viewport">
-            <div
-              style={{
-                height: `${rowVirtualizer.getTotalSize()}px`,
-                width: '100%',
-                position: 'relative',
-              }}
-            >
-              {rowVirtualizer.getVirtualItems().map((virtualRow) => {
-                const block = blocks[virtualRow.index];
-                if (!block) return null;
-                const isEditingThisRow = activeBlockIdx === virtualRow.index;
+        {/* In-Editor Exact Match Search & Navigation Bar */}
+        {showSearchBar && (
+          <div className="editor-search-bar">
+            <div className="editor-search-input-wrap">
+              <Search size={14} />
+              <input
+                ref={editorSearchInputRef}
+                type="text"
+                placeholder="Find exact text (including spaces)..."
+                value={editorSearchQuery}
+                onChange={(e) => {
+                  setEditorSearchQuery(e.target.value);
+                  setActiveMatchIndex(0);
+                  setJumpSeq((s) => s + 1);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    stepMatch(e.shiftKey ? -1 : 1);
+                  } else if (e.key === 'Escape') {
+                    setShowSearchBar(false);
+                    setEditorSearchQuery('');
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className={`case-toggle-btn ${editorCaseSensitive ? 'active' : ''}`}
+                title="Match exact letter case"
+                onClick={() => {
+                  setEditorCaseSensitive((v) => !v);
+                  setActiveMatchIndex(0);
+                  setJumpSeq((s) => s + 1);
+                }}
+              >
+                Aa
+              </button>
+            </div>
 
-                return (
-                  <div
-                    key={virtualRow.key}
-                    data-index={virtualRow.index}
-                    ref={rowVirtualizer.measureElement}
-                    className={`virtual-block-row kind-${block.kind} ${
-                      isEditingThisRow ? 'editing' : ''
-                    }`}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    onClick={() => setActiveBlockIdx(virtualRow.index)}
-                  >
-                    <span className="line-gutter">{virtualRow.index + 1}</span>
-                    {isEditingThisRow ? (
-                      <textarea
-                        autoFocus
-                        className="block-textarea"
-                        value={block.text}
-                        rows={Math.max(1, Math.ceil((block.text.length || 1) / 76))}
-                        onChange={(e) => handleBlockEdit(virtualRow.index, e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'ArrowDown' && e.currentTarget.selectionStart === block.text.length) {
-                            if (virtualRow.index + 1 < blocks.length) {
-                              e.preventDefault();
-                              setActiveBlockIdx(virtualRow.index + 1);
-                            }
-                          } else if (e.key === 'ArrowUp' && e.currentTarget.selectionStart === 0) {
-                            if (virtualRow.index > 0) {
-                              e.preventDefault();
-                              setActiveBlockIdx(virtualRow.index - 1);
-                            }
-                          } else if (
-                            e.key === 'Backspace' &&
-                            block.text.length === 0 &&
-                            blocks.length > 1
-                          ) {
-                            e.preventDefault();
-                            const nextBlocks = blocks.filter((_, idx) => idx !== virtualRow.index);
-                            const nextContent = nextBlocks.map((b) => b.text).join('\n');
-                            setBlocks(buildDocumentBlocks(nextContent));
-                            setFullContent(nextContent);
-                            setSaveState('saving');
-                            autosaveRef.current?.scheduleSave(note.id, title, nextContent);
-                            setActiveBlockIdx(Math.max(0, virtualRow.index - 1));
-                          }
-                        }}
-                      />
-                    ) : (
-                      <div className="block-rendered-line">
-                        {block.kind === 'checkbox-unchecked' || block.kind === 'checkbox-checked' ? (
-                          <label
-                            className="inline-checkbox"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const toggled =
-                                block.kind === 'checkbox-checked'
-                                  ? block.text.replace(/^([*-]\s*)\[[xX]\]/, '$1[ ]')
-                                  : block.text.replace(/^([*-]\s*)\[\s\]/, '$1[x]');
-                              handleBlockEdit(virtualRow.index, toggled);
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={block.kind === 'checkbox-checked'}
-                              readOnly
-                            />
-                            <span
-                              className={
-                                block.kind === 'checkbox-checked' ? 'checked-line-text' : ''
-                              }
-                            >
-                              {block.text.replace(/^[*-]\s*\[[ xX]\]\s*/, '')}
-                            </span>
-                          </label>
-                        ) : (
-                          <span>{block.text || '\u00A0'}</span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+            <div className="editor-search-controls">
+              <span className="editor-match-counter">
+                {isEditorSearchActive
+                  ? editorSearch.totalCount > 0
+                    ? `${clampedMatchIndex + 1} / ${editorSearch.totalCount.toLocaleString()} (${formatMatchCountLabel(editorSearch.totalCount)})`
+                    : '0 matches'
+                  : 'Exact match'}
+              </span>
+              <button
+                type="button"
+                className="icon-btn-sm"
+                title="Previous match (Shift+Enter)"
+                disabled={editorSearch.matches.length === 0}
+                onClick={() => stepMatch(-1)}
+              >
+                <ChevronUp size={15} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn-sm"
+                title="Next match (Enter)"
+                disabled={editorSearch.matches.length === 0}
+                onClick={() => stepMatch(1)}
+              >
+                <ChevronDown size={15} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn-sm"
+                title="Close find bar"
+                onClick={() => {
+                  setShowSearchBar(false);
+                  setEditorSearchQuery('');
+                }}
+              >
+                <X size={15} />
+              </button>
             </div>
           </div>
-        ) : (
-          <div className="raw-stream-container">
-            <textarea
-              className="raw-stream-textarea"
-              value={fullContent}
-              placeholder="Write your note in Markdown or plain text (unlimited length)..."
-              onChange={(e) => handleRawContentChange(e.target.value)}
-            />
-          </div>
         )}
+
+        {/* Seamless Virtualized Viewport Container (no visible boxes or borders) */}
+        <div ref={parentScrollRef} className="virtual-editor-viewport">
+          <div
+            style={{
+              height: `${rowVirtualizer.getTotalSize()}px`,
+              width: '100%',
+              position: 'relative',
+            }}
+          >
+            {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+              const block = blocks[virtualRow.index];
+              if (!block) return null;
+              const lineCount = Math.max(
+                blocks.length === 1 ? 14 : 1,
+                block.text.split('\n').length
+              );
+
+              const highlightSegments = isEditorSearchActive
+                ? splitTextIntoHighlightSegments(
+                    block.text,
+                    editorSearchQuery,
+                    editorCaseSensitive
+                  )
+                : null;
+
+              let runningLocalOffset = 0;
+
+              return (
+                <div
+                  key={virtualRow.key}
+                  data-index={virtualRow.index}
+                  ref={rowVirtualizer.measureElement}
+                  className="virtual-block-row"
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${virtualRow.start}px)`,
+                  }}
+                >
+                  <div
+                    className={`seamless-chunk-stack ${
+                      blocks.length === 1 ? 'single-chunk-stack' : ''
+                    }`}
+                  >
+                    {highlightSegments && (
+                      <div className="chunk-highlight-backdrop" aria-hidden="true">
+                        {highlightSegments.map((seg, segIdx) => {
+                          const segStartGlobal = block.charOffset + runningLocalOffset;
+                          runningLocalOffset += seg.text.length;
+                          if (!seg.isMatch) {
+                            return <React.Fragment key={segIdx}>{seg.text}</React.Fragment>;
+                          }
+                          const isCurrent =
+                            activeMatch?.field === 'content' &&
+                            activeMatch.offset === segStartGlobal;
+                          return (
+                            <mark
+                              key={segIdx}
+                              ref={isCurrent ? activeMarkRef : undefined}
+                              className={`editor-match-mark ${isCurrent ? 'active' : ''}`}
+                            >
+                              {seg.text}
+                            </mark>
+                          );
+                        })}
+                        {block.text.endsWith('\n') ? '\u200b' : null}
+                      </div>
+                    )}
+                    <textarea
+                      ref={(el) => {
+                        textareaRefs.current[virtualRow.index] = el;
+                      }}
+                      className="seamless-chunk-textarea"
+                      placeholder={
+                        virtualRow.index === 0
+                          ? 'Write your note (unlimited length)...'
+                          : undefined
+                      }
+                      value={block.text}
+                      rows={lineCount}
+                      onChange={(e) => handleBlockEdit(virtualRow.index, e.target.value)}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
 
         {/* Tags & Color Picker Footer */}
         <div className="editor-footer">

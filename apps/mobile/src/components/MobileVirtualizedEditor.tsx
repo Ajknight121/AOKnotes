@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppState,
   AppStateStatus,
@@ -14,14 +14,21 @@ import {
   DocumentBlock,
   Note,
   SNOOZE_DELETE_PRESETS,
-  buildDocumentBlocks,
+  buildSeamlessEditorChunks,
   computeDocumentStats,
+  findChunkIndexForOffset,
+  findEditorMatches,
+  formatMatchCountLabel,
   generateLargeNoteBenchmarkContent,
-  updateDocumentBlock,
+  isSearchQueryActive,
+  splitTextIntoHighlightSegments,
+  updateSeamlessEditorChunk,
 } from '@aoknotes/core';
 
 interface MobileVirtualizedEditorProps {
   note: Note;
+  initialSearchQuery?: string;
+  initialSearchCaseSensitive?: boolean;
   onSaveNote: (
     noteId: string,
     title: string,
@@ -37,6 +44,8 @@ interface MobileVirtualizedEditorProps {
 
 export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = ({
   note,
+  initialSearchQuery = '',
+  initialSearchCaseSensitive = false,
   onSaveNote,
   onToggleSafe,
   onSnoozeDelete,
@@ -46,10 +55,29 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
 }) => {
   const [title, setTitle] = useState(note.title);
   const [content, setContent] = useState(note.content);
-  const [blocks, setBlocks] = useState<DocumentBlock[]>(() =>
-    buildDocumentBlocks(note.content, 44)
+  const [chunks, setChunks] = useState<DocumentBlock[]>(() =>
+    buildSeamlessEditorChunks(note.content, 2800, 44)
   );
-  const [activeBlockIndex, setActiveBlockIndex] = useState<number | null>(null);
+
+  // Exact in-note search & jump-to-first-match state
+  const [showSearchBar, setShowSearchBar] = useState(() =>
+    isSearchQueryActive(initialSearchQuery)
+  );
+  const [editorSearchQuery, setEditorSearchQuery] = useState(initialSearchQuery);
+  const [editorCaseSensitive, setEditorCaseSensitive] = useState(initialSearchCaseSensitive);
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const [isHighlightView, setIsHighlightView] = useState(() =>
+    isSearchQueryActive(initialSearchQuery)
+  );
+  const [jumpSeq, setJumpSeq] = useState(() =>
+    isSearchQueryActive(initialSearchQuery) ? 1 : 0
+  );
+  const [pendingFocusChunk, setPendingFocusChunk] = useState<number | null>(null);
+
+  const flatListRef = useRef<FlatList<DocumentBlock> | null>(null);
+  const editorSearchInputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
+  const chunkInputRefs = useRef<Record<number, React.ComponentRef<typeof TextInput> | null>>({});
+  const lastScrolledKeyRef = useRef<string | null>(null);
 
   const onSaveRef = useRef(onSaveNote);
   onSaveRef.current = onSaveNote;
@@ -84,14 +112,125 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
     };
   }, []);
 
-  const stats = useMemo(
-    () => computeDocumentStats(content, blocks.length),
-    [content, blocks.length]
+  const stats = useMemo(() => computeDocumentStats(content), [content]);
+
+  const isEditorSearchActive = isSearchQueryActive(editorSearchQuery);
+
+  const editorSearch = useMemo(
+    () => findEditorMatches(title, content, editorSearchQuery, editorCaseSensitive),
+    [title, content, editorSearchQuery, editorCaseSensitive]
   );
 
-  const handleBlockChange = (index: number, nextLine: string) => {
-    const updated = updateDocumentBlock(blocks, index, nextLine, 44);
-    setBlocks(updated.blocks);
+  const clampedMatchIndex =
+    editorSearch.matches.length > 0
+      ? Math.min(activeMatchIndex, editorSearch.matches.length - 1)
+      : 0;
+
+  const activeMatch =
+    editorSearch.matches.length > 0 ? editorSearch.matches[clampedMatchIndex] : null;
+
+  const activeContentChunkIndex = useMemo(() => {
+    if (!activeMatch || activeMatch.field !== 'content') return -1;
+    return findChunkIndexForOffset(chunks, activeMatch.offset);
+  }, [activeMatch, chunks]);
+
+  const scrollToActiveMatch = useCallback(
+    (activeLineYInChunk?: number) => {
+      if (!activeMatch) return;
+
+      if (activeMatch.field === 'title') {
+        flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
+        return;
+      }
+
+      if (activeContentChunkIndex < 0) return;
+
+      const lineY = activeLineYInChunk ?? 0;
+
+      if (activeContentChunkIndex === 0) {
+        flatListRef.current?.scrollToOffset({
+          offset: Math.max(0, 10 + lineY - 80),
+          animated: false,
+        });
+        return;
+      }
+
+      try {
+        flatListRef.current?.scrollToIndex({
+          index: activeContentChunkIndex,
+          animated: false,
+          viewPosition: 0,
+          viewOffset: 80 - lineY,
+        });
+      } catch {
+        let estimatedY = 0;
+        for (let i = 0; i < activeContentChunkIndex; i++) {
+          estimatedY += chunks[i]?.estimatedHeight ?? 240;
+        }
+        flatListRef.current?.scrollToOffset({
+          offset: Math.max(0, estimatedY + lineY - 80),
+          animated: false,
+        });
+      }
+    },
+    [activeMatch, activeContentChunkIndex, chunks]
+  );
+
+  // Automatically jump to the first matching instance on open (and on Prev/Next match navigation)
+  useEffect(() => {
+    if (jumpSeq === 0 || !activeMatch) return;
+    lastScrolledKeyRef.current = null;
+
+    const timer = setTimeout(() => {
+      if (activeMatch.field === 'title') {
+        scrollToActiveMatch(0);
+        return;
+      }
+
+      const targetChunk = chunks[activeContentChunkIndex];
+      if (!targetChunk) return;
+
+      // Estimate vertical offset within chunk for immediate initial scroll; refined on exact onLayout
+      const localOffset = Math.max(0, activeMatch.offset - targetChunk.charOffset);
+      const beforeText = targetChunk.text.slice(0, localOffset);
+      const rawLines = beforeText.split('\n');
+      let approxVisualLines = 0;
+      for (let i = 0; i < rawLines.length - 1; i++) {
+        approxVisualLines += Math.max(1, Math.ceil((rawLines[i].length || 1) / 38));
+      }
+      approxVisualLines += Math.floor(rawLines[rawLines.length - 1].length / 38);
+      scrollToActiveMatch(approxVisualLines * 24);
+    }, 60);
+
+    return () => clearTimeout(timer);
+  }, [jumpSeq, activeMatch, activeContentChunkIndex, chunks, scrollToActiveMatch]);
+
+  // Focus chunk TextInput when transitioning from highlight view into edit mode
+  useEffect(() => {
+    if (pendingFocusChunk === null || isHighlightView) return;
+    const timer = setTimeout(() => {
+      chunkInputRefs.current[pendingFocusChunk]?.focus();
+      setPendingFocusChunk(null);
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [pendingFocusChunk, isHighlightView]);
+
+  const stepMatch = useCallback(
+    (delta: number) => {
+      if (editorSearch.matches.length === 0) return;
+      setIsHighlightView(true);
+      setActiveMatchIndex((prev) => {
+        const len = editorSearch.matches.length;
+        return ((prev + delta) % len + len) % len;
+      });
+      setJumpSeq((s) => s + 1);
+    },
+    [editorSearch.matches.length]
+  );
+
+  const handleChunkChange = (index: number, nextText: string) => {
+    const updated = updateSeamlessEditorChunk(chunks, index, nextText, 44);
+    setChunks(updated.blocks);
     setContent(updated.content);
     autosaveRef.current?.scheduleSave(note.id, title, updated.content);
   };
@@ -100,9 +239,125 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
     const large = generateLargeNoteBenchmarkContent(250_000);
     const merged = content ? `${content}\n\n${large}` : large;
     setContent(merged);
-    setBlocks(buildDocumentBlocks(merged, 44));
+    setChunks(buildSeamlessEditorChunks(merged, 2800, 44));
     autosaveRef.current?.scheduleSave(note.id, title, merged);
     autosaveRef.current?.flushNow();
+  };
+
+  const renderHighlightedSegments = (
+    text: string,
+    globalBaseOffset: number,
+    matchField: 'title' | 'content'
+  ) => {
+    const segments = splitTextIntoHighlightSegments(
+      text,
+      editorSearchQuery,
+      editorCaseSensitive
+    );
+    let runningOffset = 0;
+
+    return segments.map((seg, segIdx) => {
+      const segGlobalOffset = globalBaseOffset + runningOffset;
+      runningOffset += seg.text.length;
+
+      if (!seg.isMatch) {
+        return <Text key={segIdx}>{seg.text}</Text>;
+      }
+
+      const isCurrent =
+        activeMatch?.field === matchField && activeMatch.offset === segGlobalOffset;
+
+      return (
+        <Text
+          key={segIdx}
+          style={[
+            styles.inlineMatchHighlight,
+            isCurrent ? styles.inlineMatchHighlightActive : undefined,
+          ]}
+        >
+          {seg.text}
+        </Text>
+      );
+    });
+  };
+
+  const renderHighlightedChunk = (item: DocumentBlock, index: number) => {
+    const isTargetChunk =
+      activeMatch?.field === 'content' && index === activeContentChunkIndex;
+
+    if (!isTargetChunk || !activeMatch) {
+      return (
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => {
+            setIsHighlightView(false);
+            setPendingFocusChunk(index);
+          }}
+        >
+          <Text
+            style={[
+              styles.seamlessChunkText,
+              chunks.length === 1 ? styles.singleChunkMinHeight : undefined,
+            ]}
+          >
+            {item.text.length > 0
+              ? renderHighlightedSegments(item.text, item.charOffset, 'content')
+              : 'Note...'}
+          </Text>
+        </TouchableOpacity>
+      );
+    }
+
+    // Split the target chunk into [beforeMatchLine, matchLine, afterMatchLine]
+    // so we can measure the exact pixel Y offset of the active match line via onLayout!
+    const localMatchOffset = Math.max(0, activeMatch.offset - item.charOffset);
+    const lineStart =
+      localMatchOffset > 0 ? item.text.lastIndexOf('\n', localMatchOffset - 1) + 1 : 0;
+    const nextNewline = item.text.indexOf('\n', localMatchOffset + activeMatch.length);
+    const lineEnd = nextNewline === -1 ? item.text.length : nextNewline;
+
+    const beforeLine = lineStart > 0 ? item.text.slice(0, lineStart - 1) : null;
+    const matchLine = item.text.slice(lineStart, lineEnd);
+    const afterLine =
+      lineEnd < item.text.length ? item.text.slice(lineEnd + 1) : null;
+
+    const scrollKey = `${jumpSeq}-${activeMatch.offset}`;
+
+    return (
+      <TouchableOpacity
+        activeOpacity={0.85}
+        style={chunks.length === 1 ? styles.singleChunkMinHeight : undefined}
+        onPress={() => {
+          setIsHighlightView(false);
+          setPendingFocusChunk(index);
+        }}
+      >
+        {beforeLine !== null && (
+          <Text style={styles.seamlessChunkText}>
+            {renderHighlightedSegments(beforeLine, item.charOffset, 'content')}
+          </Text>
+        )}
+
+        <View
+          onLayout={(e) => {
+            if (lastScrolledKeyRef.current !== scrollKey) {
+              lastScrolledKeyRef.current = scrollKey;
+              scrollToActiveMatch(e.nativeEvent.layout.y);
+            }
+          }}
+        >
+          <Text style={styles.seamlessChunkText}>
+            {renderHighlightedSegments(matchLine, item.charOffset + lineStart, 'content')}
+          </Text>
+        </View>
+
+        {afterLine !== null && (
+          <Text style={styles.seamlessChunkText}>
+            {renderHighlightedSegments(afterLine, item.charOffset + lineEnd + 1, 'content')}
+          </Text>
+        )}
+      </TouchableOpacity>
+    );
   };
 
   return (
@@ -120,6 +375,24 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
 
         <View style={styles.barActions}>
           <TouchableOpacity
+            style={[styles.barBtn, showSearchBar ? styles.barBtnActive : undefined]}
+            onPress={() => {
+              setShowSearchBar((prev) => {
+                const next = !prev;
+                if (next) {
+                  setTimeout(() => editorSearchInputRef.current?.focus(), 40);
+                } else {
+                  setIsHighlightView(false);
+                  setEditorSearchQuery('');
+                }
+                return next;
+              });
+            }}
+          >
+            <Text style={styles.barBtnText}>Find</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
             style={styles.barBtn}
             onPress={() => {
               autosaveRef.current?.flushNow();
@@ -127,7 +400,7 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
             }}
           >
             <Text style={styles.barBtnText}>
-              {note.lock.inSafe ? '🔓 Out of Safe' : '🔒 Move to Safe'}
+              {note.lock.inSafe ? '🔓 Out' : '🔒 Safe'}
             </Text>
           </TouchableOpacity>
 
@@ -138,58 +411,190 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
               onShareToDesktop({ ...note, title, content });
             }}
           >
-            <Text style={styles.barBtnText}>💻 To PC</Text>
+            <Text style={styles.barBtnText}>💻 PC</Text>
           </TouchableOpacity>
         </View>
       </View>
 
-      <TextInput
-        style={styles.titleInput}
-        placeholder="Note Title..."
-        value={title}
-        onChangeText={(nextTitle) => {
-          setTitle(nextTitle);
-          autosaveRef.current?.scheduleSave(note.id, nextTitle, content);
-        }}
-      />
+      {isHighlightView && isEditorSearchActive ? (
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => setIsHighlightView(false)}
+          style={styles.titleHighlightWrap}
+        >
+          <Text style={styles.titleHighlightText}>
+            {title
+              ? renderHighlightedSegments(title, 0, 'title')
+              : 'Untitled'}
+          </Text>
+        </TouchableOpacity>
+      ) : (
+        <TextInput
+          style={styles.titleInput}
+          placeholder="Title"
+          placeholderTextColor="#94a3b8"
+          value={title}
+          onChangeText={(nextTitle) => {
+            setTitle(nextTitle);
+            autosaveRef.current?.scheduleSave(note.id, nextTitle, content);
+          }}
+        />
+      )}
 
       <View style={styles.statsStrip}>
         <Text style={styles.statsText}>
-          {stats.totalChars.toLocaleString()} chars • {stats.totalBlocks.toLocaleString()} blocks •
-          Auto-saves on app exit
+          {stats.totalChars.toLocaleString()} chars • {stats.totalWords.toLocaleString()} words •
+          Auto-saves on exit
         </Text>
         <TouchableOpacity style={styles.stressChip} onPress={handleAddStressTest}>
           <Text style={styles.stressChipText}>+250K Chars</Text>
         </TouchableOpacity>
       </View>
 
+      {showSearchBar && (
+        <View style={styles.editorSearchBar}>
+          <View style={styles.editorSearchRow}>
+            <TextInput
+              ref={editorSearchInputRef}
+              style={styles.editorSearchInput}
+              placeholder="Exact match in note (including spaces)..."
+              placeholderTextColor="#94a3b8"
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+              value={editorSearchQuery}
+              onChangeText={(txt) => {
+                setEditorSearchQuery(txt);
+                setActiveMatchIndex(0);
+                setIsHighlightView(isSearchQueryActive(txt));
+                setJumpSeq((s) => s + 1);
+              }}
+            />
+
+            <TouchableOpacity
+              style={[
+                styles.caseToggleBtn,
+                editorCaseSensitive ? styles.caseToggleBtnActive : undefined,
+              ]}
+              onPress={() => {
+                setEditorCaseSensitive((v) => !v);
+                setActiveMatchIndex(0);
+                setJumpSeq((s) => s + 1);
+              }}
+            >
+              <Text
+                style={[
+                  styles.caseToggleText,
+                  editorCaseSensitive ? styles.caseToggleTextActive : undefined,
+                ]}
+              >
+                Aa
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          <View style={styles.editorSearchNavRow}>
+            <Text style={styles.editorMatchCountText}>
+              {isEditorSearchActive
+                ? editorSearch.totalCount > 0
+                  ? `Match ${clampedMatchIndex + 1} of ${editorSearch.totalCount.toLocaleString()} (${formatMatchCountLabel(editorSearch.totalCount)})`
+                  : '0 matches'
+                : 'Type exact text to find'}
+            </Text>
+
+            <View style={styles.editorSearchNavBtns}>
+              <TouchableOpacity
+                style={styles.navChip}
+                disabled={editorSearch.matches.length === 0}
+                onPress={() => stepMatch(-1)}
+              >
+                <Text style={styles.navChipText}>▲</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.navChip}
+                disabled={editorSearch.matches.length === 0}
+                onPress={() => stepMatch(1)}
+              >
+                <Text style={styles.navChipText}>▼</Text>
+              </TouchableOpacity>
+
+              {isHighlightView && isEditorSearchActive && (
+                <TouchableOpacity
+                  style={styles.editModeChip}
+                  onPress={() => setIsHighlightView(false)}
+                >
+                  <Text style={styles.editModeChipText}>Edit</Text>
+                </TouchableOpacity>
+              )}
+
+              <TouchableOpacity
+                style={styles.navChip}
+                onPress={() => {
+                  setShowSearchBar(false);
+                  setIsHighlightView(false);
+                  setEditorSearchQuery('');
+                }}
+              >
+                <Text style={styles.navChipText}>✕</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          {isHighlightView && isEditorSearchActive && (
+            <Text style={styles.highlightHintText}>
+              Showing highlighted matches — tap anywhere in the note to edit.
+            </Text>
+          )}
+        </View>
+      )}
+
       <FlatList
-        data={blocks}
+        ref={flatListRef}
+        data={chunks}
         keyExtractor={(item) => item.id}
-        initialNumToRender={20}
-        maxToRenderPerBatch={24}
+        style={styles.editorList}
+        contentContainerStyle={styles.editorListContent}
+        keyboardShouldPersistTaps="handled"
+        initialNumToRender={6}
+        maxToRenderPerBatch={8}
         windowSize={7}
-        removeClippedSubviews
-        renderItem={({ item, index }) => (
-          <TouchableOpacity
-            activeOpacity={0.9}
-            style={styles.blockRow}
-            onPress={() => setActiveBlockIndex(index)}
-          >
-            <Text style={styles.lineNum}>{index + 1}</Text>
-            {activeBlockIndex === index ? (
-              <TextInput
-                autoFocus
-                multiline
-                style={styles.blockInput}
-                value={item.text}
-                onChangeText={(txt) => handleBlockChange(index, txt)}
-              />
-            ) : (
-              <Text style={styles.blockText}>{item.text || ' '}</Text>
-            )}
-          </TouchableOpacity>
-        )}
+        onScrollToIndexFailed={(info) => {
+          const approxOffset = info.averageItemLength * info.index;
+          flatListRef.current?.scrollToOffset({
+            offset: approxOffset,
+            animated: false,
+          });
+          setTimeout(() => {
+            flatListRef.current?.scrollToIndex({
+              index: info.index,
+              animated: false,
+              viewPosition: 0.15,
+            });
+          }, 100);
+        }}
+        renderItem={({ item, index }) =>
+          isHighlightView && isEditorSearchActive ? (
+            renderHighlightedChunk(item, index)
+          ) : (
+            <TextInput
+              ref={(el) => {
+                chunkInputRefs.current[index] = el;
+              }}
+              multiline
+              scrollEnabled={false}
+              underlineColorAndroid="transparent"
+              style={[
+                styles.seamlessChunkInput,
+                chunks.length === 1 ? styles.singleChunkMinHeight : undefined,
+              ]}
+              placeholder={index === 0 ? 'Note...' : undefined}
+              placeholderTextColor="#94a3b8"
+              value={item.text}
+              onChangeText={(txt) => handleChunkChange(index, txt)}
+            />
+          )
+        }
       />
 
       <View style={styles.bottomBar}>
@@ -231,21 +636,36 @@ const styles = StyleSheet.create({
     paddingTop: 8,
     paddingBottom: 10,
     borderBottomWidth: 1,
-    borderColor: '#e2e8f0',
+    borderColor: 'rgba(15, 23, 42, 0.08)',
   },
-  barActions: { flexDirection: 'row', gap: 8 },
+  barActions: { flexDirection: 'row', gap: 6 },
   barBtn: {
     paddingVertical: 6,
     paddingHorizontal: 10,
-    backgroundColor: '#f1f5f9',
+    backgroundColor: 'rgba(15, 23, 42, 0.06)',
     borderRadius: 8,
+  },
+  barBtnActive: {
+    backgroundColor: '#fef3c7',
   },
   barBtnText: { fontSize: 13, fontWeight: '600', color: '#0f172a' },
   titleInput: {
-    fontSize: 20,
+    fontSize: 21,
     fontWeight: '700',
+    color: '#0f172a',
     paddingHorizontal: 16,
-    paddingVertical: 10,
+    paddingTop: 12,
+    paddingBottom: 8,
+  },
+  titleHighlightWrap: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 8,
+  },
+  titleHighlightText: {
+    fontSize: 21,
+    fontWeight: '700',
+    color: '#0f172a',
   },
   statsStrip: {
     flexDirection: 'row',
@@ -253,41 +673,153 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 16,
     paddingVertical: 6,
-    backgroundColor: '#f8fafc',
+    borderBottomWidth: 1,
+    borderColor: 'rgba(15, 23, 42, 0.06)',
   },
   statsText: { fontSize: 11, color: '#64748b' },
   stressChip: {
-    backgroundColor: '#dbeafe',
+    backgroundColor: 'rgba(37, 99, 235, 0.12)',
     paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: 6,
   },
   stressChipText: { fontSize: 11, fontWeight: '600', color: '#1d4ed8' },
-  blockRow: {
-    flexDirection: 'row',
+  editorSearchBar: {
+    backgroundColor: '#fffbeb',
+    borderBottomWidth: 1,
+    borderColor: '#fde68a',
     paddingHorizontal: 14,
-    paddingVertical: 4,
-    alignItems: 'flex-start',
+    paddingVertical: 8,
+    gap: 6,
   },
-  lineNum: { width: 36, fontSize: 11, color: '#94a3b8', paddingTop: 3 },
-  blockText: { flex: 1, fontSize: 15, lineHeight: 22, color: '#0f172a' },
-  blockInput: {
+  editorSearchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  editorSearchInput: {
     flex: 1,
-    fontSize: 15,
-    lineHeight: 22,
     backgroundColor: '#ffffff',
     borderWidth: 1,
-    borderColor: '#2563eb',
+    borderColor: '#fcd34d',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    fontSize: 14,
+    color: '#0f172a',
+  },
+  caseToggleBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 7,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    backgroundColor: '#ffffff',
+  },
+  caseToggleBtnActive: {
+    backgroundColor: '#dbeafe',
+    borderColor: '#93c5fd',
+  },
+  caseToggleText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#475569',
+  },
+  caseToggleTextActive: {
+    color: '#1d4ed8',
+  },
+  editorSearchNavRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  editorMatchCountText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#92400e',
+    flex: 1,
+  },
+  editorSearchNavBtns: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  navChip: {
+    backgroundColor: '#fef3c7',
+    borderWidth: 1,
+    borderColor: '#fcd34d',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
     borderRadius: 6,
-    padding: 4,
+  },
+  navChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#92400e',
+  },
+  editModeChip: {
+    backgroundColor: '#2563eb',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  editModeChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#ffffff',
+  },
+  highlightHintText: {
+    fontSize: 11,
+    color: '#b45309',
+  },
+  editorList: {
+    flex: 1,
+  },
+  editorListContent: {
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 48,
+    flexGrow: 1,
+  },
+  seamlessChunkInput: {
+    width: '100%',
+    fontSize: 16,
+    lineHeight: 24,
+    color: '#0f172a',
+    backgroundColor: 'transparent',
+    borderWidth: 0,
+    padding: 0,
+    paddingTop: 0,
+    paddingBottom: 0,
+    margin: 0,
+    textAlignVertical: 'top',
+  },
+  seamlessChunkText: {
+    width: '100%',
+    fontSize: 16,
+    lineHeight: 24,
+    color: '#0f172a',
+  },
+  inlineMatchHighlight: {
+    backgroundColor: '#fde047',
+    color: '#0f172a',
+    fontWeight: '700',
+  },
+  inlineMatchHighlightActive: {
+    backgroundColor: '#fb923c',
+    color: '#0f172a',
+    fontWeight: '700',
+  },
+  singleChunkMinHeight: {
+    minHeight: 360,
   },
   bottomBar: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     padding: 12,
     borderTopWidth: 1,
-    borderColor: '#e2e8f0',
-    backgroundColor: '#ffffff',
+    borderColor: 'rgba(15, 23, 42, 0.08)',
+    backgroundColor: 'rgba(255, 255, 255, 0.9)',
   },
   snoozeBtn: {
     backgroundColor: '#fef3c7',

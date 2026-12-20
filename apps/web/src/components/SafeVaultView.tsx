@@ -1,5 +1,11 @@
 import React, { useState } from 'react';
-import { Note, SafeConfig } from '@aoknotes/core';
+import {
+  Note,
+  NoteSearchResult,
+  SafeConfig,
+  formatMatchCountLabel,
+  isSearchQueryActive,
+} from '@aoknotes/core';
 import {
   Fingerprint,
   KeyRound,
@@ -13,6 +19,8 @@ interface SafeVaultViewProps {
   safeConfig: SafeConfig;
   isSafeUnlocked: boolean;
   safeNotes: Note[];
+  searchQuery?: string;
+  searchResults?: Map<string, NoteSearchResult>;
   onUnlockWithPin: (pin: string) => Promise<void>;
   onUnlockWithBiometrics: () => Promise<void>;
   onLockSafeSession: () => void;
@@ -27,6 +35,8 @@ export const SafeVaultView: React.FC<SafeVaultViewProps> = ({
   safeConfig,
   isSafeUnlocked,
   safeNotes,
+  searchQuery = '',
+  searchResults,
   onUnlockWithPin,
   onUnlockWithBiometrics,
   onLockSafeSession,
@@ -162,50 +172,107 @@ export const SafeVaultView: React.FC<SafeVaultViewProps> = ({
         </div>
       </div>
 
-      {safeNotes.length === 0 ? (
-        <div className="empty-board-state">
-          <Lock size={36} />
-          <h3>Your Safe is empty</h3>
-          <p>
-            Click <strong>"Move to Safe"</strong> on any note or create a new Safe note above to
-            protect sensitive pages with AES-256-GCM encryption.
-          </p>
-        </div>
-      ) : (
-        <div className="notes-grid">
-          {safeNotes.map((note) => (
-            <div
-              key={note.id}
-              className="note-card safe-note-card"
-              style={{ backgroundColor: note.color || '#ffffff' }}
-              onClick={() => onSelectNote(note)}
-            >
-              <div className="note-card-header">
-                <h4>{note.title || 'Untitled Safe Note'}</h4>
-                <span className="safe-pill">
-                  <Lock size={11} /> Safe
-                </span>
-              </div>
-              <p className="note-card-preview">
-                {note.content.slice(0, 220) || 'Empty note...'}
+      {(() => {
+        const searchActive = isSearchQueryActive(searchQuery) && searchResults;
+        const displayedSafeNotes = searchActive
+          ? safeNotes.filter((n) => searchResults.has(n.id))
+          : safeNotes;
+
+        if (displayedSafeNotes.length === 0) {
+          return (
+            <div className="empty-board-state">
+              <Lock size={36} />
+              <h3>{searchActive ? 'No Safe notes match your search' : 'Your Safe is empty'}</h3>
+              <p>
+                {searchActive ? (
+                  <>No unlocked Safe notes contain the exact text &ldquo;{searchQuery}&rdquo;.</>
+                ) : (
+                  <>
+                    Click <strong>&quot;Move to Safe&quot;</strong> on any note or create a new Safe
+                    note above to protect sensitive pages with AES-256-GCM encryption.
+                  </>
+                )}
               </p>
-              <div className="note-card-footer" onClick={(e) => e.stopPropagation()}>
-                <span className="char-count-meta">
-                  {note.content.length.toLocaleString()} chars
-                </span>
-                <button
-                  type="button"
-                  className="btn-chip"
-                  onClick={() => onRemoveFromSafe(note)}
-                  title="Decrypt and move back to main Notes board"
-                >
-                  <Unlock size={12} /> Move Out of Safe
-                </button>
-              </div>
             </div>
-          ))}
-        </div>
-      )}
+          );
+        }
+
+        return (
+          <div className="notes-grid">
+            {displayedSafeNotes.map((note) => {
+              const matchResult = searchActive ? searchResults.get(note.id) : undefined;
+              return (
+                <div
+                  key={note.id}
+                  className="note-card safe-note-card"
+                  style={{ backgroundColor: note.color || '#ffffff' }}
+                  onClick={() => onSelectNote(note)}
+                >
+                  <div className="note-card-header">
+                    <h4>
+                      {matchResult && note.title
+                        ? matchResult.titleSegments.map((seg, i) =>
+                            seg.isMatch ? (
+                              <mark key={i} className="search-highlight">
+                                {seg.text}
+                              </mark>
+                            ) : (
+                              <React.Fragment key={i}>{seg.text}</React.Fragment>
+                            )
+                          )
+                        : note.title || 'Untitled Safe Note'}
+                    </h4>
+                    <span className="safe-pill">
+                      <Lock size={11} /> Safe
+                    </span>
+                  </div>
+
+                  {matchResult && (
+                    <div className="match-count-badge">
+                      {formatMatchCountLabel(matchResult.totalMatches)}
+                    </div>
+                  )}
+
+                  <p className="note-card-preview">
+                    {matchResult ? (
+                      <>
+                        {matchResult.previewHasLeadingEllipsis ? '…' : null}
+                        {matchResult.previewSegments.length > 0
+                          ? matchResult.previewSegments.map((seg, i) =>
+                              seg.isMatch ? (
+                                <mark key={i} className="search-highlight">
+                                  {seg.text}
+                                </mark>
+                              ) : (
+                                <React.Fragment key={i}>{seg.text}</React.Fragment>
+                              )
+                            )
+                          : 'Empty note...'}
+                        {matchResult.previewHasTrailingEllipsis ? '…' : null}
+                      </>
+                    ) : (
+                      note.content.slice(0, 220) || 'Empty note...'
+                    )}
+                  </p>
+                  <div className="note-card-footer" onClick={(e) => e.stopPropagation()}>
+                    <span className="char-count-meta">
+                      {note.content.length.toLocaleString()} chars
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-chip"
+                      onClick={() => onRemoveFromSafe(note)}
+                      title="Decrypt and move back to main Notes board"
+                    >
+                      <Unlock size={12} /> Move Out of Safe
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
     </div>
   );
 };

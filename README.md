@@ -158,3 +158,6 @@ npm run dev:web
 # Start the Expo React Native Mobile App
 npm run dev:mobile
 ```
+# Start the Expo React Native Mobile App
+npm run dev:mobile:tunnel
+```

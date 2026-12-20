@@ -5,6 +5,7 @@ export * from './cryptoLock';
 export * from './trashAndSnooze';
 export * from './exportEngine';
 export * from './backupProviders';
+export * from './search';
 
 import { Note } from './types';
 import { advanceHlcTimestamp } from './backupProviders';

@@ -130,6 +130,123 @@ export function joinDocumentBlocks(blocks: DocumentBlock[]): string {
   return texts.join('\n');
 }
 
+/**
+ * Splits a document into seamless multi-line virtual chunks (default ~2,800 chars per chunk,
+ * split cleanly on newline boundaries) for borderless, natural typing.
+ * - Normal notes reside in a single seamless multi-line chunk.
+ * - Massive notes (250K - 1M+ chars) are divided into ~100-350 virtualized multi-line chunks
+ *   so FlatList / @tanstack/react-virtual only mounts the 2-4 visible chunks in the viewport.
+ */
+export function buildSeamlessEditorChunks(
+  content: string,
+  targetCharsPerChunk = 2800,
+  charsPerVisualRow = 78
+): DocumentBlock[] {
+  if (!content) {
+    return [
+      {
+        id: 'chunk-0',
+        index: 0,
+        text: '',
+        charOffset: 0,
+        estimatedHeight: 180,
+        kind: 'paragraph',
+      },
+    ];
+  }
+
+  const rawLines = content.split('\n');
+  const chunks: DocumentBlock[] = [];
+  let currentLines: string[] = [];
+  let currentLen = 0;
+  let chunkStartOffset = 0;
+  let runningOffset = 0;
+
+  const flushChunk = () => {
+    const text = currentLines.join('\n');
+    const idx = chunks.length;
+    const visualRows = currentLines.reduce(
+      (sum, line) => sum + Math.max(1, Math.ceil((line.length || 1) / charsPerVisualRow)),
+      0
+    );
+    chunks.push({
+      id: `chunk-${idx}`,
+      index: idx,
+      text,
+      charOffset: chunkStartOffset,
+      estimatedHeight: Math.max(64, visualRows * 24 + 8),
+      kind: 'paragraph',
+    });
+  };
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    currentLines.push(line);
+    currentLen += line.length + 1;
+    runningOffset += line.length + 1;
+
+    if (currentLen >= targetCharsPerChunk && i < rawLines.length - 1) {
+      flushChunk();
+      currentLines = [];
+      currentLen = 0;
+      chunkStartOffset = runningOffset;
+    }
+  }
+
+  if (currentLines.length > 0 || chunks.length === 0) {
+    flushChunk();
+  }
+
+  return chunks;
+}
+
+/**
+ * Updates a multi-line virtual chunk in-place without splitting on `\n` during active typing,
+ * so pressing Enter naturally inserts a newline and moves the cursor down to the new line.
+ */
+export function updateSeamlessEditorChunk(
+  chunks: DocumentBlock[],
+  chunkIndex: number,
+  newChunkText: string,
+  charsPerVisualRow = 78
+): { blocks: DocumentBlock[]; content: string } {
+  if (chunkIndex < 0 || chunkIndex >= chunks.length) {
+    return { blocks: chunks, content: joinDocumentBlocks(chunks) };
+  }
+
+  const nextChunks = chunks.slice();
+  const lines = newChunkText.split('\n');
+  const visualRows = lines.reduce(
+    (sum, line) => sum + Math.max(1, Math.ceil((line.length || 1) / charsPerVisualRow)),
+    0
+  );
+
+  nextChunks[chunkIndex] = {
+    ...nextChunks[chunkIndex],
+    text: newChunkText,
+    estimatedHeight: Math.max(64, visualRows * 24 + 8),
+  };
+
+  let runningOffset =
+    chunkIndex > 0
+      ? nextChunks[chunkIndex - 1].charOffset + nextChunks[chunkIndex - 1].text.length + 1
+      : 0;
+
+  for (let i = chunkIndex; i < nextChunks.length; i++) {
+    nextChunks[i] = {
+      ...nextChunks[i],
+      index: i,
+      charOffset: runningOffset,
+    };
+    runningOffset += nextChunks[i].text.length + 1;
+  }
+
+  return {
+    blocks: nextChunks,
+    content: joinDocumentBlocks(nextChunks),
+  };
+}
+
 export function computeDocumentStats(content: string, blockCount?: number): ChunkedDocumentStats {
   const totalChars = content.length;
   const totalBlocks = blockCount ?? (totalChars === 0 ? 1 : content.split('\n').length);

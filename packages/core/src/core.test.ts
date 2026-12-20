@@ -4,12 +4,19 @@ import {
   BiometricKeyringAdapter,
   PluggableCloudBackupProvider,
   buildDocumentBlocks,
+  buildMatchPreview,
+  buildSeamlessEditorChunks,
   changeOrResetSafePin,
   computeDocumentStats,
+  countExactMatches,
   createNewNote,
   decryptSafeNoteForSession,
   exportNoteToFileArtifact,
+  findChunkIndexForOffset,
+  findEditorMatches,
+  formatMatchCountLabel,
   generateLargeNoteBenchmarkContent,
+  isSearchQueryActive,
   mergeNotesByHlc,
   moveNoteToSafe,
   parseNoteFromJsonArtifact,
@@ -19,12 +26,16 @@ import {
   reconstructVersionContent,
   recordNoteVersionAndCompact,
   removeNoteFromSafe,
+  searchNote,
+  searchNotes,
   setupSafePin,
   snoozeDeleteNote,
   softDeleteNote,
+  splitTextIntoHighlightSegments,
   unlockSafeSessionWithBiometrics,
   unlockSafeSessionWithPin,
   updateDocumentBlock,
+  updateSeamlessEditorChunk,
 } from './index';
 
 describe('@aoknotes/core — Unlimited Character Chunking & Virtualization Engine', () => {
@@ -47,6 +58,20 @@ describe('@aoknotes/core — Unlimited Character Chunking & Virtualization Engin
     const stats = computeDocumentStats(updated.content, updated.blocks.length);
     expect(stats.totalChars).toBeGreaterThan(1_000_000);
     expect(stats.totalWords).toBeGreaterThan(100_000);
+  });
+
+  it('keeps newlines inside the active seamless chunk when pressing Enter so the cursor moves down naturally', () => {
+    const initialChunks = buildSeamlessEditorChunks('First line');
+    expect(initialChunks).toHaveLength(1);
+
+    const afterEnter = updateSeamlessEditorChunk(
+      initialChunks,
+      0,
+      'First line\nSecond line typed after Enter'
+    );
+    expect(afterEnter.blocks).toHaveLength(1);
+    expect(afterEnter.blocks[0].text).toBe('First line\nSecond line typed after Enter');
+    expect(afterEnter.content).toBe('First line\nSecond line typed after Enter');
   });
 });
 
@@ -308,5 +333,103 @@ describe('@aoknotes/core — Exporting & Pluggable Backup / HLC Sync', () => {
     const importedCamping = reconciled.mergedNotes.find((n) => n.id === 'ext-md-weekend-camping')!;
     expect(importedCamping.title).toBe('Weekend Camping Plan');
     expect(importedCamping.content).toBe('Pack tent, stove, and lantern.');
+  });
+});
+
+describe('@aoknotes/core — Exact Note Search, Highlighting, Counting & Jump-to-Match', () => {
+  it('matches exact characters including spaces, trailing spaces, double spaces, and regex metacharacters', () => {
+    expect(isSearchQueryActive('')).toBe(false);
+    expect(isSearchQueryActive(' ')).toBe(true);
+    expect(isSearchQueryActive('   ')).toBe(true);
+
+    const noteA = createNewNote({
+      id: 'n-a',
+      title: 'Shopping List',
+      content: 'Buy milk and eggs.\nMilkshake is optional.\nDouble  space here [x] ($10.00).',
+    });
+    const noteB = createNewNote({
+      id: 'n-b',
+      title: 'No Spaces',
+      content: 'MilkshakeOnly',
+    });
+
+    // Trailing space must match "milk " in noteA, NOT "Milkshake" in noteA or noteB
+    const trailingSpaceResults = searchNotes([noteA, noteB], 'milk ');
+    expect(trailingSpaceResults).toHaveLength(1);
+    expect(trailingSpaceResults[0].note.id).toBe('n-a');
+    expect(trailingSpaceResults[0].totalMatches).toBe(1);
+    expect(formatMatchCountLabel(trailingSpaceResults[0].totalMatches)).toBe('1 match');
+
+    // Pure space search matches every literal space across title + content
+    const singleSpace = searchNote(noteA, ' ');
+    expect(singleSpace).not.toBeNull();
+    expect(singleSpace!.titleMatchCount).toBe(1);
+    expect(singleSpace!.contentMatchCount).toBe(10);
+    expect(singleSpace!.totalMatches).toBe(11);
+    expect(formatMatchCountLabel(singleSpace!.totalMatches)).toBe('11 matches');
+
+    // Double space only matches literal "  "
+    const doubleSpace = searchNotes([noteA, noteB], '  ');
+    expect(doubleSpace).toHaveLength(1);
+    expect(doubleSpace[0].totalMatches).toBe(1);
+
+    // Regex metacharacters match literally
+    const literalRegexChars = searchNote(noteA, '[x] ($10.00)');
+    expect(literalRegexChars).not.toBeNull();
+    expect(literalRegexChars!.totalMatches).toBe(1);
+
+    // Case-sensitive mode differentiates casing
+    expect(countExactMatches('Milk and milk', 'milk', false).count).toBe(2);
+    expect(countExactMatches('Milk and milk', 'milk', true).count).toBe(1);
+  });
+
+  it('builds a contextual preview around deep matches with highlighted segments and counts non-overlapping occurrences', () => {
+    expect(countExactMatches('aaaa', 'aa').count).toBe(2);
+
+    const prefix = 'Intro line.\n'.repeat(80);
+    const note = createNewNote({
+      id: 'deep-note',
+      title: 'Field Log',
+      content: `${prefix}Checkpoint alpha beta reached.\nSecond alpha beta confirmed.`,
+    });
+
+    const res = searchNote(note, 'alpha beta');
+    expect(res).not.toBeNull();
+    expect(res!.totalMatches).toBe(2);
+    expect(res!.previewHasLeadingEllipsis).toBe(true);
+
+    const matchedTexts = res!.previewSegments.filter((s) => s.isMatch).map((s) => s.text);
+    expect(matchedTexts).toEqual(['alpha beta', 'alpha beta']);
+
+    // Also verify highlight segment splitting preserves exact spaces
+    const segs = splitTextIntoHighlightSegments('a  b  c', '  ');
+    expect(segs.filter((s) => s.isMatch).map((s) => s.text)).toEqual(['  ', '  ']);
+
+    // Verify preview when only title matches still returns clean content preview
+    const titleOnly = buildMatchPreview('Some body content here', 'NotInBody');
+    expect(titleOnly.segments[0].isMatch).toBe(false);
+    expect(titleOnly.segments[0].text).toBe('Some body content here');
+  });
+
+  it('locates first matching instance and virtualized chunk index inside massive 500K+ character notes', () => {
+    const huge = generateLargeNoteBenchmarkContent(500_000) + '\nUNIQUE EXACT TARGET PHRASE 999';
+    const chunks = buildSeamlessEditorChunks(huge);
+    expect(chunks.length).toBeGreaterThan(50);
+
+    const { matches, totalCount } = findEditorMatches(
+      'Massive Benchmark',
+      huge,
+      'UNIQUE EXACT TARGET PHRASE 999'
+    );
+    expect(totalCount).toBe(1);
+    expect(matches).toHaveLength(1);
+    expect(matches[0].field).toBe('content');
+
+    const chunkIdx = findChunkIndexForOffset(chunks, matches[0].offset);
+    expect(chunkIdx).toBe(chunks.length - 1);
+    const localOffset = matches[0].offset - chunks[chunkIdx].charOffset;
+    expect(chunks[chunkIdx].text.slice(localOffset, localOffset + matches[0].length)).toBe(
+      'UNIQUE EXACT TARGET PHRASE 999'
+    );
   });
 });

@@ -22,19 +22,24 @@ import {
 import {
   BackupTargetConfig,
   Note,
+  NoteSearchResult,
   SafeConfig,
+  TextHighlightSegment,
   advanceHlcTimestamp,
   changeOrResetSafePin,
   createBackupProvider,
   createNewNote,
   decryptSafeNoteForSession,
   encryptSafeNoteForStorage,
+  formatMatchCountLabel,
   formatSnoozeRemaining,
+  isSearchQueryActive,
   moveNoteToSafe,
   processSnoozeAndTrashLifecycle,
   recordNoteVersionAndCompact,
   removeNoteFromSafe,
   restoreDeletedNote,
+  searchNote,
   setupSafePin,
   snoozeDeleteNote,
   softDeleteNote,
@@ -58,6 +63,58 @@ import {
 } from './src/storage/hybridStorage';
 
 type MobileTab = 'notes' | 'safe' | 'trash' | 'settings';
+
+/**
+ * Pure React Native vector-style magnifying glass search glyph (no extra icon font dependency).
+ */
+const SearchGlyph: React.FC<{ size?: number; color?: string }> = ({
+  size = 18,
+  color = '#64748b',
+}) => {
+  const lensSize = Math.round(size * 0.64);
+  const strokeWidth = Math.max(2, Math.round(size * 0.12));
+  const handleLength = Math.round(size * 0.36);
+
+  return (
+    <View style={{ width: size, height: size, position: 'relative' }}>
+      <View
+        style={{
+          width: lensSize,
+          height: lensSize,
+          borderRadius: lensSize / 2,
+          borderWidth: strokeWidth,
+          borderColor: color,
+          position: 'absolute',
+          top: 1,
+          left: 1,
+        }}
+      />
+      <View
+        style={{
+          width: handleLength,
+          height: strokeWidth,
+          backgroundColor: color,
+          borderRadius: strokeWidth / 2,
+          position: 'absolute',
+          bottom: Math.round(size * 0.15),
+          right: Math.round(size * 0.05),
+          transform: [{ rotate: '45deg' }],
+        }}
+      />
+    </View>
+  );
+};
+
+const renderHighlightedSegments = (segments: TextHighlightSegment[]) =>
+  segments.map((seg, idx) =>
+    seg.isMatch ? (
+      <Text key={idx} style={styles.searchHighlight}>
+        {seg.text}
+      </Text>
+    ) : (
+      <Text key={idx}>{seg.text}</Text>
+    )
+  );
 
 /**
  * Global Safe Shell that wraps the entire application so every screen and modal
@@ -106,6 +163,8 @@ export default function App() {
   const [busySyncId, setBusySyncId] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<MobileTab>('notes');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [safeSessionKey, setSafeSessionKey] = useState<CryptoKey | null>(null);
   const [decryptedSafeMap, setDecryptedSafeMap] = useState<Record<string, Note>>({});
@@ -119,6 +178,7 @@ export default function App() {
   notesRef.current = notes;
   const fileSyncConfigRef = useRef(fileSyncConfig);
   fileSyncConfigRef.current = fileSyncConfig;
+  const searchInputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
 
   const saveAndMirrorNotes = useCallback(
     (nextNotes: Note[], customFileSync?: MobileFileSyncConfig) => {
@@ -384,6 +444,93 @@ export default function App() {
     backupTargets.find((t) => t.type === 'pc-local') ?? DEFAULT_MOBILE_BACKUP_TARGETS[0];
   const cloudTargets = backupTargets.filter((t) => t.type !== 'pc-local');
 
+  const searchActive = isSearchQueryActive(searchQuery);
+
+  const activeBoardBaseNotes = useMemo(
+    () => notes.filter((n) => n.status === 'active' && !n.lock.inSafe),
+    [notes]
+  );
+
+  const unlockedSafeNotes = useMemo(
+    () =>
+      notes
+        .filter((n) => n.status === 'active' && n.lock.inSafe)
+        .map((n) => decryptedSafeMap[n.id] ?? n),
+    [notes, decryptedSafeMap]
+  );
+
+  const boardSearchResults = useMemo(() => {
+    const map = new Map<string, NoteSearchResult>();
+    if (!searchActive) return map;
+    for (const n of activeBoardBaseNotes) {
+      const result = searchNote(n, searchQuery, {
+        caseSensitive: searchCaseSensitive,
+        previewMaxLength: 160,
+        previewContextBefore: 40,
+      });
+      if (result) {
+        map.set(n.id, result);
+      }
+    }
+    return map;
+  }, [activeBoardBaseNotes, searchActive, searchQuery, searchCaseSensitive]);
+
+  const safeSearchResults = useMemo(() => {
+    const map = new Map<string, NoteSearchResult>();
+    if (!searchActive || !safeSessionKey) return map;
+    for (const n of unlockedSafeNotes) {
+      const result = searchNote(n, searchQuery, {
+        caseSensitive: searchCaseSensitive,
+        previewMaxLength: 160,
+        previewContextBefore: 40,
+      });
+      if (result) {
+        map.set(n.id, result);
+      }
+    }
+    return map;
+  }, [unlockedSafeNotes, safeSessionKey, searchActive, searchQuery, searchCaseSensitive]);
+
+  const displayedBoardNotes = useMemo(() => {
+    if (!searchActive) return activeBoardBaseNotes;
+    return activeBoardBaseNotes.filter((n) => boardSearchResults.has(n.id));
+  }, [activeBoardBaseNotes, searchActive, boardSearchResults]);
+
+  const displayedSafeNotes = useMemo(() => {
+    if (!searchActive || !safeSessionKey) return unlockedSafeNotes;
+    return unlockedSafeNotes.filter((n) => safeSearchResults.has(n.id));
+  }, [unlockedSafeNotes, safeSessionKey, searchActive, safeSearchResults]);
+
+  const totalBoardMatchesCount = useMemo(() => {
+    let total = 0;
+    for (const r of boardSearchResults.values()) {
+      total += r.totalMatches;
+    }
+    return total;
+  }, [boardSearchResults]);
+
+  const handleOpenSearchKeyboard = useCallback(() => {
+    if (
+      activeTab === 'trash' ||
+      activeTab === 'settings' ||
+      (activeTab === 'safe' && !safeSessionKey)
+    ) {
+      setActiveTab('notes');
+    }
+
+    const input = searchInputRef.current;
+    if (!input) return;
+
+    if (input.isFocused()) {
+      input.blur();
+      setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 40);
+    } else {
+      input.focus();
+    }
+  }, [activeTab, safeSessionKey]);
+
   const activeNote = editingNoteId
     ? decryptedSafeMap[editingNoteId] ?? notes.find((n) => n.id === editingNoteId) ?? null
     : null;
@@ -397,6 +544,8 @@ export default function App() {
         {activeNote ? (
           <MobileVirtualizedEditor
             note={activeNote}
+            initialSearchQuery={searchQuery}
+            initialSearchCaseSensitive={searchCaseSensitive}
             onSaveNote={(id, t, c, exit) => void handleSaveNote(id, t, c, exit)}
             onToggleSafe={(n) => void handleToggleSafe(n)}
             onSnoozeDelete={(n, until) =>
@@ -441,6 +590,61 @@ export default function App() {
               </TouchableOpacity>
             </View>
 
+            {/* Top Exact-Match Search Bar */}
+            <View style={styles.topSearchBarContainer}>
+              <View style={styles.topSearchInputRow}>
+                <SearchGlyph size={16} color="#64748b" />
+                <TextInput
+                  ref={searchInputRef}
+                  style={styles.topSearchInput}
+                  placeholder="Search exact text in notes (including spaces)..."
+                  placeholderTextColor="#94a3b8"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  spellCheck={false}
+                  returnKeyType="search"
+                  value={searchQuery}
+                  onChangeText={(txt) => {
+                    setSearchQuery(txt);
+                    if (
+                      txt.length > 0 &&
+                      (activeTab === 'trash' ||
+                        activeTab === 'settings' ||
+                        (activeTab === 'safe' && !safeSessionKey))
+                    ) {
+                      setActiveTab('notes');
+                    }
+                  }}
+                />
+                <TouchableOpacity
+                  style={[
+                    styles.caseToggleBtn,
+                    searchCaseSensitive ? styles.caseToggleBtnActive : undefined,
+                  ]}
+                  onPress={() => setSearchCaseSensitive((v) => !v)}
+                  accessibilityLabel="Toggle exact case matching"
+                >
+                  <Text
+                    style={[
+                      styles.caseToggleText,
+                      searchCaseSensitive ? styles.caseToggleTextActive : undefined,
+                    ]}
+                  >
+                    Aa
+                  </Text>
+                </TouchableOpacity>
+                {searchQuery.length > 0 && (
+                  <TouchableOpacity
+                    style={styles.clearSearchBtn}
+                    onPress={() => setSearchQuery('')}
+                    accessibilityLabel="Clear search"
+                  >
+                    <Text style={styles.clearSearchText}>✕</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            </View>
+
             {bannerMsg && (
               <TouchableOpacity style={styles.banner} onPress={() => setBannerMsg(null)}>
                 <Text style={styles.bannerText}>{bannerMsg}</Text>
@@ -449,25 +653,83 @@ export default function App() {
 
             <View style={styles.body}>
               {activeTab === 'notes' && (
-                <FlatList
-                  data={notes.filter((n) => n.status === 'active' && !n.lock.inSafe)}
-                  keyExtractor={(item) => item.id}
-                  renderItem={({ item }) => (
-                    <TouchableOpacity
-                      style={[styles.card, { backgroundColor: item.color || '#ffffff' }]}
-                      onPress={() => setEditingNoteId(item.id)}
-                    >
-                      <Text style={styles.cardTitle}>{item.title || 'Untitled'}</Text>
-                      <Text style={styles.cardPreview} numberOfLines={3}>
-                        {item.content || 'Empty note'}
+                <>
+                  {searchActive && (
+                    <View style={styles.searchSummaryStrip}>
+                      <Text style={styles.searchSummaryText}>
+                        {displayedBoardNotes.length}{' '}
+                        {displayedBoardNotes.length === 1 ? 'note' : 'notes'} •{' '}
+                        {formatMatchCountLabel(totalBoardMatchesCount)}
                       </Text>
-                    </TouchableOpacity>
+                      <TouchableOpacity onPress={() => setSearchQuery('')}>
+                        <Text style={styles.searchSummaryClear}>Clear</Text>
+                      </TouchableOpacity>
+                    </View>
                   )}
-                />
+
+                  <FlatList
+                    data={displayedBoardNotes}
+                    keyExtractor={(item) => item.id}
+                    keyboardShouldPersistTaps="handled"
+                    contentContainerStyle={styles.notesListContent}
+                    ListEmptyComponent={
+                      <View style={styles.emptySearchState}>
+                        <Text style={styles.emptySearchTitle}>
+                          {searchActive ? 'No matching notes' : 'No notes yet'}
+                        </Text>
+                        <Text style={styles.emptySearchSubtitle}>
+                          {searchActive
+                            ? `No notes contain the exact text "${searchQuery}".`
+                            : 'Tap "+ New Note" above to create your first local note.'}
+                        </Text>
+                      </View>
+                    }
+                    renderItem={({ item }) => {
+                      const matchResult = searchActive
+                        ? boardSearchResults.get(item.id)
+                        : undefined;
+                      return (
+                        <TouchableOpacity
+                          style={[styles.card, { backgroundColor: item.color || '#ffffff' }]}
+                          onPress={() => setEditingNoteId(item.id)}
+                        >
+                          <View style={styles.cardHeaderRow}>
+                            <Text style={styles.cardTitle}>
+                              {matchResult && item.title
+                                ? renderHighlightedSegments(matchResult.titleSegments)
+                                : item.title || 'Untitled'}
+                            </Text>
+                            {matchResult && (
+                              <View style={styles.matchCountBadge}>
+                                <Text style={styles.matchCountBadgeText}>
+                                  {formatMatchCountLabel(matchResult.totalMatches)}
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+
+                          <Text style={styles.cardPreview} numberOfLines={3}>
+                            {matchResult ? (
+                              <>
+                                {matchResult.previewHasLeadingEllipsis ? '…' : ''}
+                                {matchResult.previewSegments.length > 0
+                                  ? renderHighlightedSegments(matchResult.previewSegments)
+                                  : 'Empty note'}
+                                {matchResult.previewHasTrailingEllipsis ? '…' : ''}
+                              </>
+                            ) : (
+                              item.content || 'Empty note'
+                            )}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    }}
+                  />
+                </>
               )}
 
               {activeTab === 'safe' && (
-                <View style={styles.sectionBox}>
+                <View style={safeSessionKey ? { flex: 1 } : styles.sectionBox}>
                   {!safeConfig.isConfigured ? (
                     <View>
                       <Text style={styles.sectionTitle}>Create Your Safe PIN</Text>
@@ -481,28 +743,41 @@ export default function App() {
                       <TouchableOpacity
                         style={styles.primaryBtn}
                         onPress={async () => {
-                          const { config, sessionMasterKey } = await setupSafePin(
-                            newPinInput,
-                            {
-                              enableBiometrics: true,
-                              biometricAdapter,
+                          try {
+                            const { config, sessionMasterKey } = await setupSafePin(
+                              newPinInput,
+                              {
+                                enableBiometrics: true,
+                                biometricAdapter,
+                              }
+                            );
+                            setSafeConfig(config);
+                            await saveMobileMeta('safeConfig', config);
+                            setSafeSessionKey(sessionMasterKey);
+                            setNewPinInput('');
+                            if (pendingNoteToLock) {
+                              const locked = await moveNoteToSafe(
+                                pendingNoteToLock,
+                                sessionMasterKey
+                              );
+                              saveAndMirrorNotes(
+                                notesRef.current.map((n) =>
+                                  n.id === locked.id ? locked : n
+                                )
+                              );
+                              setPendingNoteToLock(null);
+                              setBannerMsg('🔒 Safe PIN created & note moved to Safe!');
+                            } else {
+                              setBannerMsg('🔒 Safe PIN created & Safe unlocked!');
                             }
-                          );
-                          setSafeConfig(config);
-                          await saveMobileMeta('safeConfig', config);
-                          setSafeSessionKey(sessionMasterKey);
-                          setNewPinInput('');
-                          if (pendingNoteToLock) {
-                            const locked = await moveNoteToSafe(
-                              pendingNoteToLock,
-                              sessionMasterKey
+                          } catch (err) {
+                            setBannerMsg(
+                              `⚠️ ${
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Could not set Safe PIN.'
+                              }`
                             );
-                            saveAndMirrorNotes(
-                              notesRef.current.map((n) =>
-                                n.id === locked.id ? locked : n
-                              )
-                            );
-                            setPendingNoteToLock(null);
                           }
                         }}
                       >
@@ -526,12 +801,23 @@ export default function App() {
                       <TouchableOpacity
                         style={styles.primaryBtn}
                         onPress={async () => {
-                          const { sessionMasterKey } = await unlockSafeSessionWithPin(
-                            pinInput,
-                            safeConfig
-                          );
-                          setSafeSessionKey(sessionMasterKey);
-                          setPinInput('');
+                          try {
+                            const { sessionMasterKey } = await unlockSafeSessionWithPin(
+                              pinInput,
+                              safeConfig
+                            );
+                            setSafeSessionKey(sessionMasterKey);
+                            setPinInput('');
+                            setBannerMsg('🔓 Safe unlocked!');
+                          } catch (err) {
+                            setBannerMsg(
+                              `⚠️ ${
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Incorrect Safe PIN.'
+                              }`
+                            );
+                          }
                         }}
                       >
                         <Text style={styles.primaryBtnText}>Unlock Safe with PIN</Text>
@@ -543,12 +829,23 @@ export default function App() {
                           { marginTop: 10, backgroundColor: '#0d9488' },
                         ]}
                         onPress={async () => {
-                          const { sessionMasterKey } =
-                            await unlockSafeSessionWithBiometrics(
-                              safeConfig,
-                              biometricAdapter
+                          try {
+                            const { sessionMasterKey } =
+                              await unlockSafeSessionWithBiometrics(
+                                safeConfig,
+                                biometricAdapter
+                              );
+                            setSafeSessionKey(sessionMasterKey);
+                            setBannerMsg('🔓 Safe unlocked with biometrics!');
+                          } catch (err) {
+                            setBannerMsg(
+                              `⚠️ ${
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Biometric unlock failed.'
+                              }`
                             );
-                          setSafeSessionKey(sessionMasterKey);
+                          }
                         }}
                       >
                         <Text style={styles.primaryBtnText}>
@@ -558,23 +855,64 @@ export default function App() {
                     </View>
                   ) : (
                     <FlatList
-                      data={notes
-                        .filter((n) => n.status === 'active' && n.lock.inSafe)
-                        .map((n) => decryptedSafeMap[n.id] ?? n)}
+                      data={displayedSafeNotes}
                       keyExtractor={(item) => item.id}
-                      renderItem={({ item }) => (
-                        <TouchableOpacity
-                          style={styles.card}
-                          onPress={() => setEditingNoteId(item.id)}
-                        >
-                          <Text style={styles.cardTitle}>
-                            🔒 {item.title || 'Safe Note'}
+                      keyboardShouldPersistTaps="handled"
+                      contentContainerStyle={styles.notesListContent}
+                      ListEmptyComponent={
+                        <View style={styles.emptySearchState}>
+                          <Text style={styles.emptySearchTitle}>
+                            {searchActive
+                              ? 'No matching Safe notes'
+                              : 'Your Safe is empty'}
                           </Text>
-                          <Text style={styles.cardPreview} numberOfLines={3}>
-                            {item.content}
+                          <Text style={styles.emptySearchSubtitle}>
+                            {searchActive
+                              ? `No unlocked Safe notes contain "${searchQuery}".`
+                              : 'Move notes to your Safe to protect them with AES-256-GCM encryption.'}
                           </Text>
-                        </TouchableOpacity>
-                      )}
+                        </View>
+                      }
+                      renderItem={({ item }) => {
+                        const matchResult = searchActive
+                          ? safeSearchResults.get(item.id)
+                          : undefined;
+                        return (
+                          <TouchableOpacity
+                            style={styles.card}
+                            onPress={() => setEditingNoteId(item.id)}
+                          >
+                            <View style={styles.cardHeaderRow}>
+                              <Text style={styles.cardTitle}>
+                                🔒{' '}
+                                {matchResult && item.title
+                                  ? renderHighlightedSegments(matchResult.titleSegments)
+                                  : item.title || 'Safe Note'}
+                              </Text>
+                              {matchResult && (
+                                <View style={styles.matchCountBadge}>
+                                  <Text style={styles.matchCountBadgeText}>
+                                    {formatMatchCountLabel(matchResult.totalMatches)}
+                                  </Text>
+                                </View>
+                              )}
+                            </View>
+                            <Text style={styles.cardPreview} numberOfLines={3}>
+                              {matchResult ? (
+                                <>
+                                  {matchResult.previewHasLeadingEllipsis ? '…' : ''}
+                                  {matchResult.previewSegments.length > 0
+                                    ? renderHighlightedSegments(matchResult.previewSegments)
+                                    : 'Empty note'}
+                                  {matchResult.previewHasTrailingEllipsis ? '…' : ''}
+                                </>
+                              ) : (
+                                item.content || 'Empty note'
+                              )}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      }}
                     />
                   )}
                 </View>
@@ -891,18 +1229,28 @@ export default function App() {
                     <TouchableOpacity
                       style={styles.primaryBtn}
                       onPress={async () => {
-                        const { config, sessionMasterKey } =
-                          await changeOrResetSafePin(newPinInput, safeConfig, {
-                            unlockedSessionMasterKey: safeSessionKey ?? undefined,
-                            forceResetVault: true,
-                            enableBiometrics: true,
-                            biometricAdapter,
-                          });
-                        setSafeConfig(config);
-                        await saveMobileMeta('safeConfig', config);
-                        setSafeSessionKey(sessionMasterKey);
-                        setNewPinInput('');
-                        setBannerMsg('Safe PIN updated in Settings!');
+                        try {
+                          const { config, sessionMasterKey } =
+                            await changeOrResetSafePin(newPinInput, safeConfig, {
+                              unlockedSessionMasterKey: safeSessionKey ?? undefined,
+                              forceResetVault: true,
+                              enableBiometrics: true,
+                              biometricAdapter,
+                            });
+                          setSafeConfig(config);
+                          await saveMobileMeta('safeConfig', config);
+                          setSafeSessionKey(sessionMasterKey);
+                          setNewPinInput('');
+                          setBannerMsg('🔒 Safe PIN updated in Settings!');
+                        } catch (err) {
+                          setBannerMsg(
+                            `⚠️ ${
+                              err instanceof Error
+                                ? err.message
+                                : 'Could not update Safe PIN.'
+                            }`
+                          );
+                        }
                       }}
                     >
                       <Text style={styles.primaryBtnText}>Save New Safe PIN</Text>
@@ -910,6 +1258,17 @@ export default function App() {
                   </View>
                 </ScrollView>
               )}
+
+              {/* Bottom-left Search Icon above the menu — focuses top search bar & opens keyboard */}
+              <TouchableOpacity
+                style={styles.bottomLeftSearchFab}
+                onPress={handleOpenSearchKeyboard}
+                activeOpacity={0.85}
+                accessibilityRole="button"
+                accessibilityLabel="Search notes"
+              >
+                <SearchGlyph size={22} color="#ffffff" />
+              </TouchableOpacity>
             </View>
 
             <View style={styles.tabBar}>
@@ -958,9 +1317,105 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   newBtnText: { color: '#ffffff', fontWeight: '600' },
+  topSearchBarContainer: {
+    backgroundColor: '#ffffff',
+    paddingHorizontal: 14,
+    paddingTop: 8,
+    paddingBottom: 10,
+    borderBottomWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  topSearchInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#f1f5f9',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    gap: 8,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  topSearchInput: {
+    flex: 1,
+    fontSize: 14,
+    color: '#0f172a',
+    paddingVertical: 4,
+  },
+  caseToggleBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    backgroundColor: '#ffffff',
+  },
+  caseToggleBtnActive: {
+    backgroundColor: '#dbeafe',
+    borderColor: '#93c5fd',
+  },
+  caseToggleText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#475569',
+  },
+  caseToggleTextActive: {
+    color: '#1d4ed8',
+  },
+  clearSearchBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+  },
+  clearSearchText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#64748b',
+  },
+  searchSummaryStrip: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    backgroundColor: '#fffbeb',
+    borderWidth: 1,
+    borderColor: '#fde68a',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    marginBottom: 10,
+  },
+  searchSummaryText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#92400e',
+  },
+  searchSummaryClear: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#2563eb',
+  },
   banner: { backgroundColor: '#fef3c7', padding: 10 },
   bannerText: { color: '#92400e', fontWeight: '600', textAlign: 'center', fontSize: 13 },
-  body: { flex: 1, padding: 14 },
+  body: { flex: 1, padding: 14, position: 'relative' },
+  notesListContent: { paddingBottom: 84 },
+  emptySearchState: {
+    backgroundColor: '#ffffff',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    padding: 20,
+    alignItems: 'center',
+  },
+  emptySearchTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#0f172a',
+    marginBottom: 4,
+  },
+  emptySearchSubtitle: {
+    fontSize: 13,
+    color: '#64748b',
+    textAlign: 'center',
+  },
   card: {
     backgroundColor: '#ffffff',
     padding: 14,
@@ -969,8 +1424,49 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#e2e8f0',
   },
-  cardTitle: { fontSize: 16, fontWeight: '700', marginBottom: 4 },
-  cardPreview: { fontSize: 14, color: '#475569' },
+  cardHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    gap: 8,
+    marginBottom: 4,
+  },
+  cardTitle: { fontSize: 16, fontWeight: '700', color: '#0f172a', flex: 1 },
+  matchCountBadge: {
+    backgroundColor: '#fef3c7',
+    borderWidth: 1,
+    borderColor: '#fcd34d',
+    borderRadius: 99,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  matchCountBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#92400e',
+  },
+  cardPreview: { fontSize: 14, color: '#475569', lineHeight: 20 },
+  searchHighlight: {
+    backgroundColor: '#fde047',
+    color: '#0f172a',
+    fontWeight: '700',
+  },
+  bottomLeftSearchFab: {
+    position: 'absolute',
+    left: 16,
+    bottom: 16,
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: '#2563eb',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#0f172a',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.22,
+    shadowRadius: 8,
+    elevation: 6,
+  },
   sectionBox: {
     backgroundColor: '#ffffff',
     padding: 16,

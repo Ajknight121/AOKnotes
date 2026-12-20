@@ -4,6 +4,7 @@ import {
   BackupTargetConfig,
   NOTE_PALETTE_COLORS,
   Note,
+  NoteSearchResult,
   PersonalPcSyncProvider,
   SafeConfig,
   advanceHlcTimestamp,
@@ -12,11 +13,14 @@ import {
   createNewNote,
   decryptSafeNoteForSession,
   encryptSafeNoteForStorage,
+  formatMatchCountLabel,
+  isSearchQueryActive,
   moveNoteToSafe,
   processSnoozeAndTrashLifecycle,
   recordNoteVersionAndCompact,
   removeNoteFromSafe,
   restoreDeletedNote,
+  searchNote,
   setupSafePin,
   snoozeDeleteNote,
   softDeleteNote,
@@ -36,6 +40,7 @@ import {
   Sparkles,
   Timer,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_BACKUP_TARGETS,
@@ -63,6 +68,7 @@ export const App: React.FC = () => {
   const [backupTargets, setBackupTargets] = useState<BackupTargetConfig[]>(DEFAULT_BACKUP_TARGETS);
   const [activeTab, setActiveTab] = useState<ActiveTab>('notes');
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
 
   // Quick Note Capture Bar State
@@ -501,21 +507,66 @@ export const App: React.FC = () => {
     return Array.from(set);
   }, [notes]);
 
+  const searchActive = isSearchQueryActive(searchQuery);
+
+  const safeNotesForView = useMemo(() => {
+    return notes
+      .filter((n) => n.status === 'active' && n.lock.inSafe)
+      .map((n) => decryptedSafeCache[n.id] ?? n);
+  }, [notes, decryptedSafeCache]);
+
+  const boardSearchResults = useMemo(() => {
+    const map = new Map<string, NoteSearchResult>();
+    if (!searchActive) return map;
+    for (const n of notes) {
+      if (n.status !== 'active' || n.lock.inSafe) continue;
+      if (selectedTag && !n.tags.includes(selectedTag)) continue;
+      const result = searchNote(n, searchQuery, {
+        caseSensitive: searchCaseSensitive,
+        previewMaxLength: 200,
+        previewContextBefore: 50,
+      });
+      if (result) {
+        map.set(n.id, result);
+      }
+    }
+    return map;
+  }, [notes, searchActive, searchQuery, searchCaseSensitive, selectedTag]);
+
+  const safeSearchResults = useMemo(() => {
+    const map = new Map<string, NoteSearchResult>();
+    if (!searchActive || !safeSessionKey) return map;
+    for (const n of safeNotesForView) {
+      const result = searchNote(n, searchQuery, {
+        caseSensitive: searchCaseSensitive,
+        previewMaxLength: 200,
+        previewContextBefore: 50,
+      });
+      if (result) {
+        map.set(n.id, result);
+      }
+    }
+    return map;
+  }, [safeNotesForView, safeSessionKey, searchActive, searchQuery, searchCaseSensitive]);
+
   const activeBoardNotes = useMemo(() => {
     return notes.filter((n) => {
       if (n.status !== 'active' || n.lock.inSafe) return false;
       if (selectedTag && !n.tags.includes(selectedTag)) return false;
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        return (
-          n.title.toLowerCase().includes(q) ||
-          n.content.toLowerCase().includes(q) ||
-          n.tags.some((t) => t.toLowerCase().includes(q))
-        );
+      if (searchActive) {
+        return boardSearchResults.has(n.id);
       }
       return true;
     });
-  }, [notes, searchQuery, selectedTag]);
+  }, [notes, selectedTag, searchActive, boardSearchResults]);
+
+  const totalBoardMatchesCount = useMemo(() => {
+    let total = 0;
+    for (const r of boardSearchResults.values()) {
+      total += r.totalMatches;
+    }
+    return total;
+  }, [boardSearchResults]);
 
   const pinnedNotes = useMemo(
     () => activeBoardNotes.filter((n) => n.pinned),
@@ -525,12 +576,6 @@ export const App: React.FC = () => {
     () => activeBoardNotes.filter((n) => !n.pinned),
     [activeBoardNotes]
   );
-
-  const safeNotesForView = useMemo(() => {
-    return notes
-      .filter((n) => n.status === 'active' && n.lock.inSafe)
-      .map((n) => decryptedSafeCache[n.id] ?? n);
-  }, [notes, decryptedSafeCache]);
 
   const snoozedNotes = useMemo(
     () => notes.filter((n) => n.status === 'snooze_deleted'),
@@ -584,10 +629,28 @@ export const App: React.FC = () => {
           <Search size={17} />
           <input
             type="text"
-            placeholder="Search local notes, tags, or content..."
+            placeholder="Search exact text in notes (including spaces)..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
+          <button
+            type="button"
+            className={`case-toggle-btn ${searchCaseSensitive ? 'active' : ''}`}
+            title="Match exact letter case"
+            onClick={() => setSearchCaseSensitive((v) => !v)}
+          >
+            Aa
+          </button>
+          {searchQuery.length > 0 && (
+            <button
+              type="button"
+              className="search-clear-btn"
+              title="Clear search"
+              onClick={() => setSearchQuery('')}
+            >
+              <X size={15} />
+            </button>
+          )}
         </div>
 
         <div className="top-actions">
@@ -727,6 +790,26 @@ export const App: React.FC = () => {
                 )}
               </div>
 
+              {searchActive && (
+                <div className="search-results-summary">
+                  <span>
+                    Exact search for <code>{searchQuery}</code>:{' '}
+                    <strong>
+                      {activeBoardNotes.length}{' '}
+                      {activeBoardNotes.length === 1 ? 'note' : 'notes'}
+                    </strong>{' '}
+                    ({formatMatchCountLabel(totalBoardMatchesCount)})
+                  </span>
+                  <button
+                    type="button"
+                    className="text-link-btn"
+                    onClick={() => setSearchQuery('')}
+                  >
+                    Clear search
+                  </button>
+                </div>
+              )}
+
               {/* Pinned Notes Section */}
               {pinnedNotes.length > 0 && (
                 <section className="board-group">
@@ -736,6 +819,7 @@ export const App: React.FC = () => {
                       <NoteCard
                         key={note.id}
                         note={note}
+                        searchResult={boardSearchResults.get(note.id)}
                         onSelect={() => setEditingNoteId(note.id)}
                         onTogglePin={() =>
                           handleUpdateNote(note.id, { pinned: !note.pinned })
@@ -759,7 +843,11 @@ export const App: React.FC = () => {
                   <div className="empty-board-state">
                     <Sparkles size={32} />
                     <h3>No notes match your view</h3>
-                    <p>Create a note above or check your Safe and Snoozed tabs.</p>
+                    <p>
+                      {searchActive
+                        ? `No notes contain the exact text "${searchQuery}".`
+                        : 'Create a note above or check your Safe and Snoozed tabs.'}
+                    </p>
                   </div>
                 ) : (
                   <div className="notes-grid">
@@ -767,6 +855,7 @@ export const App: React.FC = () => {
                       <NoteCard
                         key={note.id}
                         note={note}
+                        searchResult={boardSearchResults.get(note.id)}
                         onSelect={() => setEditingNoteId(note.id)}
                         onTogglePin={() =>
                           handleUpdateNote(note.id, { pinned: !note.pinned })
@@ -788,6 +877,8 @@ export const App: React.FC = () => {
               safeConfig={safeConfig}
               isSafeUnlocked={safeSessionKey !== null}
               safeNotes={safeNotesForView}
+              searchQuery={searchQuery}
+              searchResults={safeSearchResults}
               onUnlockWithPin={handleUnlockSafeWithPin}
               onUnlockWithBiometrics={handleUnlockSafeWithBiometrics}
               onLockSafeSession={() => {
@@ -818,6 +909,8 @@ export const App: React.FC = () => {
       {activeEditingNote && (
         <VirtualizedNoteEditor
           note={activeEditingNote}
+          initialSearchQuery={searchQuery}
+          initialSearchCaseSensitive={searchCaseSensitive}
           onUpdateNote={handleUpdateNote}
           onClose={() => setEditingNoteId(null)}
           onOpenVersionHistory={() => setHistoryNoteId(activeEditingNote.id)}
@@ -894,6 +987,7 @@ export const App: React.FC = () => {
 
 interface NoteCardProps {
   note: Note;
+  searchResult?: NoteSearchResult;
   onSelect: () => void;
   onTogglePin: () => void;
   onMoveToSafe: () => void;
@@ -902,6 +996,7 @@ interface NoteCardProps {
 
 const NoteCard: React.FC<NoteCardProps> = ({
   note,
+  searchResult,
   onSelect,
   onTogglePin,
   onMoveToSafe,
@@ -914,7 +1009,19 @@ const NoteCard: React.FC<NoteCardProps> = ({
       onClick={onSelect}
     >
       <div className="note-card-header">
-        <h4>{note.title || 'Untitled'}</h4>
+        <h4>
+          {searchResult && note.title
+            ? searchResult.titleSegments.map((seg, idx) =>
+                seg.isMatch ? (
+                  <mark key={idx} className="search-highlight">
+                    {seg.text}
+                  </mark>
+                ) : (
+                  <React.Fragment key={idx}>{seg.text}</React.Fragment>
+                )
+              )
+            : note.title || 'Untitled'}
+        </h4>
         <button
           type="button"
           className={`icon-btn pin-btn ${note.pinned ? 'active' : ''}`}
@@ -928,6 +1035,12 @@ const NoteCard: React.FC<NoteCardProps> = ({
         </button>
       </div>
 
+      {searchResult && (
+        <div className="match-count-badge">
+          {formatMatchCountLabel(searchResult.totalMatches)}
+        </div>
+      )}
+
       {note.restoredFromSnoozeAt && (
         <div className="restored-snooze-pill">
           <Timer size={11} /> Restored from Snooze Delete
@@ -935,7 +1048,25 @@ const NoteCard: React.FC<NoteCardProps> = ({
       )}
 
       <p className="note-card-preview">
-        {note.content.slice(0, 220) || 'Empty note...'}
+        {searchResult ? (
+          <>
+            {searchResult.previewHasLeadingEllipsis ? '…' : null}
+            {searchResult.previewSegments.length > 0
+              ? searchResult.previewSegments.map((seg, idx) =>
+                  seg.isMatch ? (
+                    <mark key={idx} className="search-highlight">
+                      {seg.text}
+                    </mark>
+                  ) : (
+                    <React.Fragment key={idx}>{seg.text}</React.Fragment>
+                  )
+                )
+              : 'Empty note...'}
+            {searchResult.previewHasTrailingEllipsis ? '…' : null}
+          </>
+        ) : (
+          note.content.slice(0, 220) || 'Empty note...'
+        )}
       </p>
 
       {note.tags.length > 0 && (
