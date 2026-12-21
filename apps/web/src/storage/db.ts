@@ -1,8 +1,12 @@
 import {
   BackupTargetConfig,
+  DeviceProfile,
   Note,
   SafeConfig,
+  VaultIdentity,
+  createLocalDeviceProfile,
   createNewNote,
+  createVaultIdentity,
 } from '@aoknotes/core';
 
 const DB_NAME = 'aoknotes-local-db';
@@ -211,4 +215,46 @@ export async function saveMetaValue<T>(key: string, value: T): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+function guessWebDeviceName(): string {
+  if (typeof navigator === 'undefined') return 'Web Browser';
+  const ua = navigator.userAgent || '';
+  const browser = ua.includes('Edg/')
+    ? 'Edge'
+    : ua.includes('Firefox/')
+      ? 'Firefox'
+      : ua.includes('Safari/') && !ua.includes('Chrome/')
+        ? 'Safari'
+        : 'Chrome';
+  const os = ua.includes('Windows')
+    ? 'Windows'
+    : ua.includes('Mac OS')
+      ? 'macOS'
+      : ua.includes('Linux')
+        ? 'Linux'
+        : 'Desktop';
+  return `${browser} on ${os}`;
+}
+
+export async function loadOrCreateDeviceProfile(): Promise<DeviceProfile> {
+  const existing = await loadMetaValue<DeviceProfile>('deviceProfile');
+  if (existing && existing.deviceId) {
+    return existing;
+  }
+  const created = createLocalDeviceProfile('web', guessWebDeviceName());
+  await saveMetaValue('deviceProfile', created);
+  return created;
+}
+
+export async function loadOrCreateVaultIdentity(
+  device: DeviceProfile
+): Promise<VaultIdentity> {
+  const existing = await loadMetaValue<VaultIdentity>('vaultIdentity');
+  if (existing && existing.vaultId) {
+    return existing;
+  }
+  const created = createVaultIdentity(device);
+  await saveMetaValue('vaultIdentity', created);
+  return created;
 }

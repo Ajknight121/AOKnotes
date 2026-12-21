@@ -1,4 +1,5 @@
 import { Note } from './types';
+import { advanceHlcTimestamp } from './hlc';
 
 /**
  * Deleting, Recently Deleted (Trash), and Snooze Delete Engine.
@@ -53,20 +54,22 @@ export const SNOOZE_DELETE_PRESETS: SnoozePreset[] = [
   },
 ];
 
-export function softDeleteNote(note: Note, now = Date.now()): Note {
+export function softDeleteNote(note: Note, now = Date.now(), deviceId?: string): Note {
   return {
     ...note,
     status: 'trashed',
     deletedAt: now,
     snoozeUntil: undefined,
     updatedAt: now,
+    hlcTimestamp: advanceHlcTimestamp(deviceId ?? note.deviceId, note.hlcTimestamp, now),
   };
 }
 
 export function snoozeDeleteNote(
   note: Note,
   snoozeUntilTimestamp: number,
-  now = Date.now()
+  now = Date.now(),
+  deviceId?: string
 ): Note {
   return {
     ...note,
@@ -74,16 +77,51 @@ export function snoozeDeleteNote(
     deletedAt: now,
     snoozeUntil: snoozeUntilTimestamp,
     updatedAt: now,
+    hlcTimestamp: advanceHlcTimestamp(deviceId ?? note.deviceId, note.hlcTimestamp, now),
   };
 }
 
-export function restoreDeletedNote(note: Note, now = Date.now()): Note {
+export function restoreDeletedNote(note: Note, now = Date.now(), deviceId?: string): Note {
   return {
     ...note,
     status: 'active',
     deletedAt: undefined,
     snoozeUntil: undefined,
+    permanentlyDeletedAt: undefined,
     updatedAt: now,
+    hlcTimestamp: advanceHlcTimestamp(deviceId ?? note.deviceId, note.hlcTimestamp, now),
+  };
+}
+
+/**
+ * Converts a note into a lightweight `'deleted'` tombstone with an advanced HLC timestamp
+ * so permanent deletion propagates cleanly to PC Daemon and all paired devices without resurrecting.
+ */
+export function permanentlyDeleteNoteTombstone(
+  note: Note,
+  deviceId?: string,
+  now = Date.now()
+): Note {
+  return {
+    ...note,
+    title: '',
+    content: '',
+    preview: '',
+    tags: [],
+    pinned: false,
+    versions: [],
+    status: 'deleted',
+    deletedAt: note.deletedAt ?? now,
+    permanentlyDeletedAt: now,
+    snoozeUntil: undefined,
+    updatedAt: now,
+    hlcTimestamp: advanceHlcTimestamp(deviceId ?? note.deviceId, note.hlcTimestamp, now),
+    lock: {
+      inSafe: false,
+      isEncryptedAtRest: false,
+      iv: undefined,
+      titleIv: undefined,
+    },
   };
 }
 
@@ -102,7 +140,8 @@ export interface LifecycleProcessReport {
  */
 export function processSnoozeAndTrashLifecycle(
   notes: Note[],
-  now = Date.now()
+  now = Date.now(),
+  deviceId?: string
 ): LifecycleProcessReport {
   const nextNotes: Note[] = [];
   const restoredFromSnooze: Note[] = [];
@@ -122,6 +161,7 @@ export function processSnoozeAndTrashLifecycle(
         snoozeUntil: undefined,
         restoredFromSnoozeAt: now,
         updatedAt: now,
+        hlcTimestamp: advanceHlcTimestamp(deviceId ?? note.deviceId, note.hlcTimestamp, now),
       };
       nextNotes.push(restored);
       restoredFromSnooze.push(restored);
@@ -135,6 +175,7 @@ export function processSnoozeAndTrashLifecycle(
       now - note.deletedAt >= TRASH_RETENTION_MS
     ) {
       purgedNoteIds.push(note.id);
+      nextNotes.push(permanentlyDeleteNoteTombstone(note, deviceId, now));
       changed = true;
       continue;
     }

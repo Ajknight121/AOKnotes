@@ -3,36 +3,38 @@ import {
   BackupSyncResult,
   BackupTargetConfig,
   BackupTargetType,
+  DeviceProfile,
+  EncryptedPairingOffer,
   Note,
+  SyncVaultContext,
+  VaultIdentity,
 } from './types';
+import { advanceHlcTimestamp } from './hlc';
 import {
   exportNoteToFileArtifact,
   parseNoteFromMarkdownArtifact,
 } from './exportEngine';
 import { recordNoteVersionAndCompact } from './versioning';
+import {
+  EncryptedCloudVaultEnvelope,
+  decryptCloudVaultPayload,
+  encryptCloudVaultPayload,
+} from './vaultIdentity';
 
-/**
- * Generates or advances a Hybrid Logical Clock (HLC) string (`<wallTimeMs>-<counter>-<deviceId>`)
- * for deterministic conflict-free sync across Phone, Web, and Personal PC.
- */
-export function advanceHlcTimestamp(
-  deviceId: string,
-  previousHlc?: string,
-  now = Date.now()
-): string {
-  const paddedNow = String(now).padStart(15, '0');
-  if (!previousHlc) {
-    return `${paddedNow}-0000-${deviceId}`;
-  }
-  const parts = previousHlc.split('-');
-  const prevTime = parts[0] ?? '';
-  const prevCounter = parseInt(parts[1] ?? '0', 10) || 0;
+export { advanceHlcTimestamp };
 
-  if (paddedNow > prevTime) {
-    return `${paddedNow}-0000-${deviceId}`;
+export class VaultMismatchError extends Error {
+  readonly daemonVaultId: string;
+  readonly daemonSafeKeyFingerprint?: string;
+
+  constructor(daemonVaultId: string, daemonSafeKeyFingerprint?: string) {
+    super(
+      `Personal PC belongs to a different vault (${daemonVaultId}). Pair this device or import its Recovery Key to join that vault.`
+    );
+    this.name = 'VaultMismatchError';
+    this.daemonVaultId = daemonVaultId;
+    this.daemonSafeKeyFingerprint = daemonSafeKeyFingerprint;
   }
-  const nextCounter = String(prevCounter + 1).padStart(4, '0');
-  return `${prevTime}-${nextCounter}-${deviceId}`;
 }
 
 /**
@@ -121,7 +123,14 @@ export class PersonalPcSyncProvider implements BackupProvider {
     return h;
   }
 
-  async testConnection(): Promise<{ online: boolean; details?: string }> {
+  async testConnection(): Promise<{
+    online: boolean;
+    details?: string;
+    vaultId?: string;
+    safeKeyFingerprint?: string;
+    pairedDevices?: DeviceProfile[];
+    lanAddresses?: string[];
+  }> {
     try {
       const res = await fetch(`${this.endpointUrl}/api/status`, {
         method: 'GET',
@@ -130,10 +139,21 @@ export class PersonalPcSyncProvider implements BackupProvider {
       if (!res.ok) {
         return { online: false, details: `HTTP ${res.status}` };
       }
-      const data = (await res.json()) as { hostname?: string; vaultPath?: string };
+      const data = (await res.json()) as {
+        hostname?: string;
+        vaultPath?: string;
+        vaultId?: string;
+        safeKeyFingerprint?: string;
+        pairedDevices?: DeviceProfile[];
+        lanAddresses?: string[];
+      };
       return {
         online: true,
         details: `Connected to ${data.hostname || 'Personal PC'} (${data.vaultPath || 'Local Vault'})`,
+        vaultId: data.vaultId,
+        safeKeyFingerprint: data.safeKeyFingerprint,
+        pairedDevices: data.pairedDevices,
+        lanAddresses: data.lanAddresses,
       };
     } catch (err) {
       return {
@@ -145,11 +165,13 @@ export class PersonalPcSyncProvider implements BackupProvider {
 
   async syncDelta(
     localNotes: Note[],
-    lastSyncCursor?: string
+    lastSyncCursor?: string,
+    context?: SyncVaultContext
   ): Promise<{
     mergedNotes: Note[];
     newCursor: string;
     result: BackupSyncResult;
+    vaultMeta?: VaultIdentity;
   }> {
     const res = await fetch(`${this.endpointUrl}/api/sync`, {
       method: 'POST',
@@ -157,8 +179,23 @@ export class PersonalPcSyncProvider implements BackupProvider {
       body: JSON.stringify({
         notes: localNotes,
         cursor: lastSyncCursor,
+        vaultId: context?.vaultId,
+        vaultName: context?.vaultName,
+        device: context?.device,
+        safeKeyFingerprint: context?.safeKeyFingerprint,
       }),
     });
+
+    if (res.status === 409) {
+      const errBody = (await res.json().catch(() => ({}))) as {
+        daemonVaultId?: string;
+        daemonSafeKeyFingerprint?: string;
+      };
+      throw new VaultMismatchError(
+        errBody.daemonVaultId || 'unknown',
+        errBody.daemonSafeKeyFingerprint
+      );
+    }
 
     if (!res.ok) {
       throw new Error(`PC Sync failed with HTTP ${res.status}`);
@@ -170,19 +207,55 @@ export class PersonalPcSyncProvider implements BackupProvider {
       pushedCount: number;
       pulledCount: number;
       syncedAt: number;
+      vaultMeta?: VaultIdentity;
     };
 
     return {
       mergedNotes: payload.mergedNotes,
       newCursor: payload.cursor,
+      vaultMeta: payload.vaultMeta,
       result: {
         targetId: this.id,
         syncedAt: payload.syncedAt,
         pushedCount: payload.pushedCount,
         pulledCount: payload.pulledCount,
         mode: 'auto',
+        vaultMeta: payload.vaultMeta,
       },
     };
+  }
+
+  async createPairingOffer(
+    offer: EncryptedPairingOffer
+  ): Promise<{ shortCode: string; expiresAt: number }> {
+    const res = await fetch(`${this.endpointUrl}/api/pairing/offer`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ offer }),
+    });
+
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || `Create pairing offer failed with HTTP ${res.status}`);
+    }
+
+    return (await res.json()) as { shortCode: string; expiresAt: number };
+  }
+
+  async claimPairingOffer(shortCode: string): Promise<EncryptedPairingOffer> {
+    const res = await fetch(`${this.endpointUrl}/api/pairing/claim`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ shortCode: shortCode.trim().toUpperCase() }),
+    });
+
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || `Claim pairing offer failed with HTTP ${res.status}`);
+    }
+
+    const data = (await res.json()) as { offer: EncryptedPairingOffer };
+    return data.offer;
   }
 
   async manualOneTimeBackup(localNotes: Note[]): Promise<BackupSyncResult> {
@@ -250,6 +323,7 @@ export class PluggableCloudBackupProvider implements BackupProvider {
   readonly displayName: string;
   private readonly config: BackupTargetConfig;
   private inMemoryCloudVault: Note[] = [];
+  private inMemoryEncryptedBlob: EncryptedCloudVaultEnvelope | null = null;
 
   constructor(config: BackupTargetConfig) {
     this.id = config.id;
@@ -291,20 +365,45 @@ export class PluggableCloudBackupProvider implements BackupProvider {
 
   async syncDelta(
     localNotes: Note[],
-    lastSyncCursor?: string
+    lastSyncCursor?: string,
+    context?: SyncVaultContext
   ): Promise<{
     mergedNotes: Note[];
     newCursor: string;
     result: BackupSyncResult;
   }> {
     const now = Date.now();
+    const useE2ee = Boolean(this.config.encryptBeforeUpload && context?.cloudSubkeyBase64);
 
     if (this.config.endpointUrl.startsWith('local-cloud-sim://')) {
+      let remoteNotes = this.inMemoryCloudVault;
+      if (useE2ee && this.inMemoryEncryptedBlob && context?.cloudSubkeyBase64) {
+        const decrypted = await decryptCloudVaultPayload<{ notes: Note[] }>(
+          this.inMemoryEncryptedBlob,
+          context.cloudSubkeyBase64
+        );
+        remoteNotes = decrypted.notes ?? [];
+      }
+
       const { mergedNotes, pushedCount, pulledCount } = mergeNotesByHlc(
         localNotes,
-        this.inMemoryCloudVault
+        remoteNotes
       );
-      this.inMemoryCloudVault = mergedNotes.map((n) => ({ ...n }));
+
+      if (useE2ee && context?.cloudSubkeyBase64) {
+        this.inMemoryEncryptedBlob = await encryptCloudVaultPayload(
+          {
+            vaultId: context.vaultId,
+            safeKeyFingerprint: context.safeKeyFingerprint,
+            notes: mergedNotes,
+          },
+          context.cloudSubkeyBase64
+        );
+        this.inMemoryCloudVault = [];
+      } else {
+        this.inMemoryCloudVault = mergedNotes.map((n) => ({ ...n }));
+      }
+
       return {
         mergedNotes,
         newCursor: `cloud-cursor-${now}`,
@@ -318,6 +417,30 @@ export class PluggableCloudBackupProvider implements BackupProvider {
       };
     }
 
+    const requestBody =
+      useE2ee && context?.cloudSubkeyBase64
+        ? {
+            vaultId: context.vaultId,
+            safeKeyFingerprint: context.safeKeyFingerprint,
+            cursor: lastSyncCursor,
+            bucketOrFolder: this.config.bucketOrFolder,
+            encryptedVault: await encryptCloudVaultPayload(
+              {
+                vaultId: context.vaultId,
+                safeKeyFingerprint: context.safeKeyFingerprint,
+                notes: localNotes,
+              },
+              context.cloudSubkeyBase64
+            ),
+          }
+        : {
+            vaultId: context?.vaultId,
+            safeKeyFingerprint: context?.safeKeyFingerprint,
+            notes: localNotes,
+            cursor: lastSyncCursor,
+            bucketOrFolder: this.config.bucketOrFolder,
+          };
+
     // Standard REST / WebDAV / S3 JSON vault sync
     const res = await fetch(`${this.config.endpointUrl.replace(/\/+$/, '')}/sync`, {
       method: 'POST',
@@ -327,11 +450,7 @@ export class PluggableCloudBackupProvider implements BackupProvider {
           ? { Authorization: `Bearer ${this.config.pairingTokenOrApiKey}` }
           : {}),
       },
-      body: JSON.stringify({
-        notes: localNotes,
-        cursor: lastSyncCursor,
-        bucketOrFolder: this.config.bucketOrFolder,
-      }),
+      body: JSON.stringify(requestBody),
     });
 
     if (!res.ok) {
@@ -339,14 +458,24 @@ export class PluggableCloudBackupProvider implements BackupProvider {
     }
 
     const data = (await res.json()) as {
-      mergedNotes: Note[];
+      mergedNotes?: Note[];
+      encryptedVault?: EncryptedCloudVaultEnvelope;
       cursor?: string;
       pushedCount?: number;
       pulledCount?: number;
     };
 
+    let mergedNotes = data.mergedNotes ?? localNotes;
+    if (data.encryptedVault && context?.cloudSubkeyBase64) {
+      const decrypted = await decryptCloudVaultPayload<{ notes: Note[] }>(
+        data.encryptedVault,
+        context.cloudSubkeyBase64
+      );
+      mergedNotes = mergeNotesByHlc(localNotes, decrypted.notes ?? []).mergedNotes;
+    }
+
     return {
-      mergedNotes: data.mergedNotes,
+      mergedNotes,
       newCursor: data.cursor ?? `cloud-cursor-${now}`,
       result: {
         targetId: this.id,
@@ -356,6 +485,10 @@ export class PluggableCloudBackupProvider implements BackupProvider {
         mode: 'auto',
       },
     };
+  }
+
+  getEncryptedCloudBlobForTest(): EncryptedCloudVaultEnvelope | null {
+    return this.inMemoryEncryptedBlob;
   }
 
   async manualOneTimeBackup(localNotes: Note[]): Promise<BackupSyncResult> {
@@ -436,8 +569,8 @@ export function reconcileSqliteWithMirroredFiles(params: {
     const existing = noteMap.get(parsed.id);
 
     if (existing) {
-      // Never overwrite an encrypted Safe note with a plaintext Markdown file
-      if (existing.lock.inSafe && existing.lock.isEncryptedAtRest) {
+      // Never resurrect a permanently deleted tombstone or overwrite an encrypted Safe note from Markdown
+      if (existing.status === 'deleted' || (existing.lock.inSafe && existing.lock.isEncryptedAtRest)) {
         continue;
       }
 

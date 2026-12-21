@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
-import { SafeConfig } from '@aoknotes/core';
+import { SafeConfig, VaultIdentity, formatKeyFingerprint } from '@aoknotes/core';
 import {
   Fingerprint,
   HardDrive,
   KeyRound,
+  Link2,
   RotateCcw,
   Settings,
   ShieldAlert,
@@ -12,9 +13,11 @@ import {
 
 interface SettingsModalProps {
   safeConfig: SafeConfig;
+  vaultIdentity: VaultIdentity;
   isSafeUnlocked: boolean;
   totalNotesCount: number;
   totalCharsAcrossAllNotes: number;
+  onOpenPairingModal: (tab?: 'pair' | 'join' | 'recovery') => void;
   onChangeOrResetPin: (params: {
     currentPin?: string;
     newPin: string;
@@ -26,9 +29,11 @@ interface SettingsModalProps {
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   safeConfig,
+  vaultIdentity,
   isSafeUnlocked,
   totalNotesCount,
   totalCharsAcrossAllNotes,
+  onOpenPairingModal,
   onChangeOrResetPin,
   onClose,
 }) => {
@@ -95,12 +100,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <div className="settings-section">
           <h4>
-            <KeyRound size={16} /> {safeConfig.isConfigured ? 'Change or Reset Safe PIN' : 'Set Up Safe PIN'}
+            <KeyRound size={16} />{' '}
+            {safeConfig.isConfigured
+              ? 'Change or Reset Local Safe PIN (This Device Only)'
+              : 'Set Up Local Safe PIN (This Device Only)'}
           </h4>
           <p className="settings-desc">
             {safeConfig.isConfigured
-              ? 'Update the PIN used to unlock your Safe. If your Safe is currently unlocked or you enter your current PIN, all existing Safe notes are preserved automatically.'
-              : 'Configure a PIN for locking sensitive pages into your Safe.'}
+              ? 'Your Safe PIN and biometrics are local to this browser only—changing them does not affect your phone or other paired devices. All existing Safe notes are preserved automatically.'
+              : 'Configure a local PIN for locking sensitive pages into your Safe on this browser.'}
           </p>
 
           <form onSubmit={handlePinResetSubmit} className="dialog-form">
@@ -177,6 +185,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 : 'Create Safe PIN'}
             </button>
           </form>
+        </div>
+
+        <div className="settings-divider" />
+
+        <div className="settings-section">
+          <h4>
+            <Link2 size={16} /> Vault Identity &amp; Multi-Device Sync
+          </h4>
+          <p className="settings-desc">
+            Vault ID: <code>{vaultIdentity.vaultId}</code> • Safe Key ID:{' '}
+            <code>{formatKeyFingerprint(safeConfig.safeKeyFingerprint)}</code> •{' '}
+            {vaultIdentity.pairedDevices.length} paired device(s)
+          </p>
+          <div className="backup-card-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => onOpenPairingModal('pair')}
+            >
+              <Link2 size={14} /> Pair Another Device (QR / Code)
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => onOpenPairingModal('recovery')}
+            >
+              <KeyRound size={14} /> View Offline Recovery Key
+            </button>
+          </div>
         </div>
 
         <div className="settings-divider" />

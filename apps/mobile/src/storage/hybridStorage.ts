@@ -3,10 +3,14 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as SQLite from 'expo-sqlite';
 import {
   BackupTargetConfig,
-   ExternalMarkdownFileInput,
+  DeviceProfile,
+  ExternalMarkdownFileInput,
   Note,
   SafeConfig,
+  VaultIdentity,
+  createLocalDeviceProfile,
   createNewNote,
+  createVaultIdentity,
   exportNoteToFileArtifact,
   parseNoteFromJsonArtifact,
   reconcileSqliteWithMirroredFiles,
@@ -285,8 +289,12 @@ export async function mirrorNotesToFileSystem(
       }
     }
 
-    // Only write plaintext Markdown mirror for notes that are NOT encrypted inside the Safe
-    if (fileSyncConfig.mirrorMarkdown && !(note.lock.inSafe && note.lock.isEncryptedAtRest)) {
+    // Only write plaintext Markdown mirror for non-deleted notes that are NOT encrypted inside the Safe
+    if (
+      fileSyncConfig.mirrorMarkdown &&
+      note.status !== 'deleted' &&
+      !(note.lock.inSafe && note.lock.isEncryptedAtRest)
+    ) {
       const mdFileName = getMarkdownFileNameForNote(note);
       expectedMdFiles.add(mdFileName);
       const mdArtifact = exportNoteToFileArtifact(note, 'md');
@@ -615,8 +623,72 @@ export async function selectAndSyncExternalAndroidFolder(
 }
 
 /**
+ * Archives undecryptable old local Safe notes into a timestamped backup file inside the `AOKnotes/`
+ * folder when the user chooses "Keep Paired Vault Key Only" during a dual-Safe conflict.
+ */
+export async function archiveUnmergedSafeNotesLocally(
+  oldSafeNotes: Note[],
+  oldSafeKeyFingerprint?: string,
+  folderName = DEFAULT_VAULT_FOLDER_NAME
+): Promise<string | null> {
+  if (Platform.OS === 'web' || !FileSystem.documentDirectory) {
+    return null;
+  }
+  const dirs = await ensureInternalVaultDirectories(folderName);
+  if (!dirs) return null;
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupUri = `${dirs.rootDir}unmerged-safe-backup-${stamp}.aok.json`;
+  await FileSystem.writeAsStringAsync(
+    backupUri,
+    JSON.stringify(
+      {
+        schema: 'aoknotes-unmerged-safe-backup-v1',
+        archivedAt: Date.now(),
+        oldSafeKeyFingerprint,
+        notes: oldSafeNotes,
+      },
+      null,
+      2
+    ),
+    { encoding: FileSystem.EncodingType.UTF8 }
+  );
+  return backupUri;
+}
+
+export async function loadOrCreateMobileDeviceProfile(): Promise<DeviceProfile> {
+  const existing = await loadMobileMeta<DeviceProfile>('deviceProfile');
+  if (existing && existing.deviceId) {
+    return existing;
+  }
+  const platform =
+    Platform.OS === 'ios' ? 'ios' : Platform.OS === 'android' ? 'android' : 'web';
+  const defaultName =
+    Platform.OS === 'ios'
+      ? 'iPhone / iPad'
+      : Platform.OS === 'android'
+        ? 'Android Phone'
+        : 'Mobile Web Preview';
+  const created = createLocalDeviceProfile(platform, defaultName);
+  await saveMobileMeta('deviceProfile', created);
+  return created;
+}
+
+export async function loadOrCreateMobileVaultIdentity(
+  device: DeviceProfile
+): Promise<VaultIdentity> {
+  const existing = await loadMobileMeta<VaultIdentity>('vaultIdentity');
+  if (existing && existing.vaultId) {
+    return existing;
+  }
+  const created = createVaultIdentity(device);
+  await saveMobileMeta('vaultIdentity', created);
+  return created;
+}
+
+/**
  * Loads the complete Mobile Vault on app startup:
- * - Loads `safeConfig`, `backupTargets`, and `fileSyncConfig` from SQLite `meta`.
+ * - Loads `deviceProfile`, `vaultIdentity`, `safeConfig`, `backupTargets`, and `fileSyncConfig` from SQLite `meta`.
  * - Loads `notes` from SQLite `notes` table.
  * - Reconciles against the `AOKnotes/` mirrored `.aok.json` and `.md` files (so even if SQLite was cleared
  *   or an external `.md` file was edited while the app was closed, all changes are loaded!).
@@ -626,15 +698,19 @@ export async function loadInitialMobileVault(): Promise<{
   safeConfig: SafeConfig;
   backupTargets: BackupTargetConfig[];
   fileSyncConfig: MobileFileSyncConfig;
+  deviceProfile: DeviceProfile;
+  vaultIdentity: VaultIdentity;
   reconcileSummary?: string;
 }> {
-  const [loadedSafe, loadedTargets, loadedFileSync, seededFlag, sqliteNotes] =
+  const deviceProfile = await loadOrCreateMobileDeviceProfile();
+  const [loadedSafe, loadedTargets, loadedFileSync, seededFlag, sqliteNotes, vaultIdentity] =
     await Promise.all([
       loadMobileMeta<SafeConfig>('safeConfig'),
       loadMobileMeta<BackupTargetConfig[]>('backupTargets'),
       loadMobileMeta<MobileFileSyncConfig>('fileSyncConfig'),
       loadMobileMeta<boolean>('seeded'),
       readAllNotesFromSqlite(),
+      loadOrCreateMobileVaultIdentity(deviceProfile),
     ]);
 
   const safeConfig = loadedSafe ?? DEFAULT_MOBILE_SAFE_CONFIG;
@@ -664,6 +740,8 @@ export async function loadInitialMobileVault(): Promise<{
       safeConfig,
       backupTargets,
       fileSyncConfig,
+      deviceProfile,
+      vaultIdentity,
     };
   }
 
@@ -672,7 +750,7 @@ export async function loadInitialMobileVault(): Promise<{
     sqliteNotes,
     jsonFileNotes,
     markdownFiles,
-    deviceId: 'mobile-local',
+    deviceId: deviceProfile.deviceId,
   });
 
   await persistMobileNotes(reconciled.mergedNotes, fileSyncConfig);
@@ -692,6 +770,8 @@ export async function loadInitialMobileVault(): Promise<{
     safeConfig,
     backupTargets,
     fileSyncConfig,
+    deviceProfile,
+    vaultIdentity,
     reconcileSummary,
   };
 }

@@ -3,7 +3,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { PersonalPcSyncProvider, createNewNote } from '@aoknotes/core';
+import {
+  PersonalPcSyncProvider,
+  VaultMismatchError,
+  createEncryptedPairingOffer,
+  createLocalDeviceProfile,
+  createNewNote,
+  createVaultIdentity,
+  decryptPairingOffer,
+  decryptSafeNoteForSession,
+  generatePairingSecret,
+  moveNoteToSafe,
+  permanentlyDeleteNoteTombstone,
+  setupSafePin,
+  unlockSafeSessionWithPin,
+  wrapExistingMasterKeyWithPin,
+} from '@aoknotes/core';
 import { createPcDaemonServer } from './server.js';
 
 describe('@aoknotes/pc-daemon — Personal PC Auto Sync, Manual Backup & Desktop Share', () => {
@@ -65,5 +80,124 @@ describe('@aoknotes/pc-daemon — Personal PC Auto Sync, Manual Backup & Desktop
     expect(fs.existsSync(shareRes.savedPath)).toBe(true);
     const sharedFileContent = fs.readFileSync(shareRes.savedPath, 'utf8');
     expect(sharedFileContent).toContain('# Grocery & Hardware List');
+  });
+
+  it('relays zero-knowledge single-use pairing offers, syncs Safe notes across devices with different PINs, enforces vault matching, and syncs tombstones', async () => {
+    const webDevice = createLocalDeviceProfile('web', 'Work Laptop');
+    const phoneDevice = createLocalDeviceProfile('android', 'Pixel Phone');
+    const vault = createVaultIdentity(webDevice, 'Personal Vault');
+
+    const webProvider = new PersonalPcSyncProvider({
+      id: 'pc-web',
+      type: 'pc-local',
+      displayName: 'PC',
+      enabled: true,
+      autoSyncWhenAvailable: true,
+      endpointUrl: baseUrl,
+      encryptBeforeUpload: false,
+    });
+
+    // 1. Web sets up Safe with PIN "1111", locks a note, and syncs to PC Daemon
+    const webSafe = await setupSafePin('1111');
+    const secretNote = await moveNoteToSafe(
+      createNewNote({
+        id: 'safe-lan-1',
+        title: 'Tax Pin',
+        content: 'IRS PIN 90210',
+        deviceId: webDevice.deviceId,
+      }),
+      webSafe.sessionMasterKey,
+      webDevice.deviceId
+    );
+
+    const firstSync = await webProvider.syncDelta([secretNote], undefined, {
+      vaultId: vault.vaultId,
+      vaultName: vault.vaultName,
+      device: webDevice,
+      safeKeyFingerprint: webSafe.safeKeyFingerprint,
+    });
+    expect(firstSync.vaultMeta?.vaultId).toBe(vault.vaultId);
+    expect(firstSync.vaultMeta?.safeKeyFingerprint).toBe(webSafe.safeKeyFingerprint);
+
+    // 2. Web posts zero-knowledge encrypted pairing offer to PC Daemon
+    const pairingSecret = generatePairingSecret();
+    const offer = await createEncryptedPairingOffer(
+      {
+        vaultId: vault.vaultId,
+        vaultName: vault.vaultName,
+        rawSafeMasterKeyBase64: webSafe.rawMasterKeyBase64,
+        safeKeyFingerprint: webSafe.safeKeyFingerprint,
+      },
+      pairingSecret
+    );
+    const posted = await webProvider.createPairingOffer(offer);
+    expect(daemon.getActivePairingOfferCount()).toBe(1);
+
+    // 3. Phone claims the offer (single-use burn!) and sets its OWN local PIN "987654"
+    const phoneProvider = new PersonalPcSyncProvider({
+      id: 'pc-phone',
+      type: 'pc-local',
+      displayName: 'PC',
+      enabled: true,
+      autoSyncWhenAvailable: true,
+      endpointUrl: baseUrl,
+      encryptBeforeUpload: false,
+    });
+    const claimedOffer = await phoneProvider.claimPairingOffer(posted.shortCode);
+    expect(daemon.getActivePairingOfferCount()).toBe(0);
+
+    // Second claim attempt must fail (single-use)
+    await expect(phoneProvider.claimPairingOffer(posted.shortCode)).rejects.toThrow(/not found|used/i);
+
+    const decryptedPayload = await decryptPairingOffer(claimedOffer, pairingSecret);
+    const phoneSafe = await wrapExistingMasterKeyWithPin(
+      decryptedPayload.rawSafeMasterKeyBase64!,
+      '987654'
+    );
+
+    // 4. Phone syncs with PC Daemon, unlocks with its OWN PIN "987654", and decrypts Web's Safe note!
+    const phoneSync = await phoneProvider.syncDelta([], undefined, {
+      vaultId: decryptedPayload.vaultId,
+      device: phoneDevice,
+      safeKeyFingerprint: phoneSafe.safeKeyFingerprint,
+    });
+    expect(phoneSync.mergedNotes).toHaveLength(1);
+    expect(phoneSync.vaultMeta?.pairedDevices).toHaveLength(2);
+
+    const unlockedPhone = await unlockSafeSessionWithPin('987654', phoneSafe.config);
+    const decryptedOnPhone = await decryptSafeNoteForSession(
+      phoneSync.mergedNotes[0],
+      unlockedPhone.sessionMasterKey
+    );
+    expect(decryptedOnPhone.content).toBe('IRS PIN 90210');
+
+    // 5. Phone permanently deletes the note (tombstone) -> Web syncs and sees status === 'deleted' (no resurrection!)
+    const tombstone = permanentlyDeleteNoteTombstone(
+      phoneSync.mergedNotes[0],
+      phoneDevice.deviceId,
+      Date.now() + 5000
+    );
+    await phoneProvider.syncDelta([tombstone], undefined, {
+      vaultId: decryptedPayload.vaultId,
+      device: phoneDevice,
+      safeKeyFingerprint: phoneSafe.safeKeyFingerprint,
+    });
+
+    const webPull = await webProvider.syncDelta([secretNote], undefined, {
+      vaultId: vault.vaultId,
+      device: webDevice,
+      safeKeyFingerprint: webSafe.safeKeyFingerprint,
+    });
+    expect(webPull.mergedNotes[0].status).toBe('deleted');
+
+    // 6. Unpaired Device C with a different vaultId is rejected with VaultMismatchError (HTTP 409)
+    const strangerDevice = createLocalDeviceProfile('web', 'Stranger');
+    const strangerVault = createVaultIdentity(strangerDevice, 'Other Vault');
+    await expect(
+      webProvider.syncDelta([], undefined, {
+        vaultId: strangerVault.vaultId,
+        device: strangerDevice,
+      })
+    ).rejects.toBeInstanceOf(VaultMismatchError);
   });
 });

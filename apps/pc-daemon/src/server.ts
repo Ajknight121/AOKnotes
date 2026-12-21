@@ -2,7 +2,13 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { Note, mergeNotesByHlc } from '@aoknotes/core';
+import {
+  DeviceProfile,
+  EncryptedPairingOffer,
+  Note,
+  VaultIdentity,
+  mergeNotesByHlc,
+} from '@aoknotes/core';
 
 export interface PcDaemonOptions {
   port?: number;
@@ -35,6 +41,7 @@ export function createPcDaemonServer(options: PcDaemonOptions = {}) {
   const snapshotsDir = path.join(vaultDir, 'snapshots');
   const sharedDir = path.join(vaultDir, 'shared-from-device');
   const notesFilePath = path.join(vaultDir, 'notes.json');
+  const vaultMetaFilePath = path.join(vaultDir, 'vault-meta.json');
 
   fs.mkdirSync(vaultDir, { recursive: true });
   fs.mkdirSync(snapshotsDir, { recursive: true });
@@ -42,6 +49,9 @@ export function createPcDaemonServer(options: PcDaemonOptions = {}) {
 
   const sseClients = new Set<http.ServerResponse>();
   const sharedHistory: SharedDesktopFileEntry[] = [];
+  // Ephemeral zero-knowledge pairing offers (in-memory only, single-use, 5-min TTL)
+  const pairingOffers = new Map<string, EncryptedPairingOffer>();
+  const claimAttemptsByIp = new Map<string, number[]>();
 
   function readVaultNotes(): Note[] {
     if (!fs.existsSync(notesFilePath)) {
@@ -57,6 +67,55 @@ export function createPcDaemonServer(options: PcDaemonOptions = {}) {
 
   function writeVaultNotes(notes: Note[]): void {
     fs.writeFileSync(notesFilePath, JSON.stringify(notes, null, 2), 'utf8');
+  }
+
+  function readVaultMeta(): VaultIdentity | null {
+    if (!fs.existsSync(vaultMetaFilePath)) {
+      return null;
+    }
+    try {
+      const raw = fs.readFileSync(vaultMetaFilePath, 'utf8');
+      return JSON.parse(raw) as VaultIdentity;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeVaultMeta(meta: VaultIdentity): void {
+    fs.writeFileSync(vaultMetaFilePath, JSON.stringify(meta, null, 2), 'utf8');
+  }
+
+  function pruneExpiredOffers(now = Date.now()): void {
+    for (const [code, offer] of pairingOffers.entries()) {
+      if (offer.expiresAt <= now) {
+        pairingOffers.delete(code);
+      }
+    }
+  }
+
+  function checkClaimRateLimit(ip: string, now = Date.now()): boolean {
+    const windowMs = 60_000;
+    const recent = (claimAttemptsByIp.get(ip) ?? []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= 15) {
+      claimAttemptsByIp.set(ip, recent);
+      return false;
+    }
+    recent.push(now);
+    claimAttemptsByIp.set(ip, recent);
+    return true;
+  }
+
+  function upsertPairedDevice(
+    devices: DeviceProfile[],
+    incoming: DeviceProfile,
+    syncedAt: number
+  ): DeviceProfile[] {
+    const next = devices.filter((d) => d.deviceId !== incoming.deviceId);
+    next.unshift({
+      ...incoming,
+      lastSyncedAt: syncedAt,
+    });
+    return next;
   }
 
   function broadcastEvent(eventName: string, payload: unknown): void {
@@ -104,20 +163,26 @@ export function createPcDaemonServer(options: PcDaemonOptions = {}) {
       return;
     }
 
+    const url = req.url?.split('?')[0] ?? '/';
+
     if (options.pairingToken) {
       const provided = req.headers['x-aok-pairing-token'];
-      if (provided !== options.pairingToken && req.url !== '/api/events') {
+      // Allow SSE stream & zero-knowledge pairing claim (protected by single-use shortCode + PBKDF2 AES-GCM envelope)
+      if (
+        provided !== options.pairingToken &&
+        url !== '/api/events' &&
+        url !== '/api/pairing/claim'
+      ) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Invalid pairing token' }));
         return;
       }
     }
 
-    const url = req.url?.split('?')[0] ?? '/';
-
     try {
       if (req.method === 'GET' && url === '/api/status') {
         const notes = readVaultNotes();
+        const meta = readVaultMeta();
         const snapshots = fs.existsSync(snapshotsDir) ? fs.readdirSync(snapshotsDir) : [];
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -126,11 +191,115 @@ export function createPcDaemonServer(options: PcDaemonOptions = {}) {
             hostname: os.hostname(),
             lanAddresses: getLocalLanAddresses(),
             vaultPath: vaultDir,
-            noteCount: notes.length,
+            noteCount: notes.filter((n) => n.status !== 'deleted').length,
             snapshotCount: snapshots.length,
             sharedFiles: sharedHistory.slice(0, 10),
+            vaultId: meta?.vaultId,
+            vaultName: meta?.vaultName,
+            safeKeyFingerprint: meta?.safeKeyFingerprint,
+            pairedDevices: meta?.pairedDevices ?? [],
           })
         );
+        return;
+      }
+
+      if (req.method === 'POST' && url === '/api/pairing/offer') {
+        const body = await readJsonBody<{ offer?: EncryptedPairingOffer }>(req);
+        const offer = body.offer;
+        if (
+          !offer ||
+          typeof offer.shortCode !== 'string' ||
+          typeof offer.vaultId !== 'string' ||
+          typeof offer.saltBase64 !== 'string' ||
+          typeof offer.ivBase64 !== 'string' ||
+          typeof offer.ciphertextBase64 !== 'string'
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid encrypted pairing offer.' }));
+          return;
+        }
+
+        const now = Date.now();
+        pruneExpiredOffers(now);
+        const normalizedCode = offer.shortCode.trim().toUpperCase();
+        const clampedExpiresAt = Math.min(
+          offer.expiresAt || now + 5 * 60_000,
+          now + 10 * 60_000
+        );
+
+        // Cap in-memory offers to 5 active entries
+        if (pairingOffers.size >= 5) {
+          const oldestKey = pairingOffers.keys().next().value;
+          if (oldestKey) pairingOffers.delete(oldestKey);
+        }
+
+        const storedOffer: EncryptedPairingOffer = {
+          ...offer,
+          shortCode: normalizedCode,
+          expiresAt: clampedExpiresAt,
+        };
+        pairingOffers.set(normalizedCode, storedOffer);
+
+        // Initialize daemon vault metadata if not yet bound to a vault
+        const currentMeta = readVaultMeta();
+        if (!currentMeta) {
+          writeVaultMeta({
+            vaultId: offer.vaultId,
+            vaultName: 'My AOKnotes Vault',
+            createdAt: now,
+            pairedDevices: [],
+          });
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            shortCode: normalizedCode,
+            expiresAt: clampedExpiresAt,
+          })
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && url === '/api/pairing/claim') {
+        const remoteIp = req.socket.remoteAddress || 'unknown';
+        const now = Date.now();
+        if (!checkClaimRateLimit(remoteIp, now)) {
+          res.writeHead(429, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Too many pairing attempts. Wait 1 minute and try again.' }));
+          return;
+        }
+
+        const body = await readJsonBody<{ shortCode?: string }>(req);
+        const normalizedCode = (body.shortCode || '').trim().toUpperCase();
+        if (!normalizedCode) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Pairing shortCode is required.' }));
+          return;
+        }
+
+        const offer = pairingOffers.get(normalizedCode);
+        if (!offer) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Pairing code not found or already used.' }));
+          return;
+        }
+
+        // Single-use atomic burn
+        pairingOffers.delete(normalizedCode);
+
+        if (offer.expiresAt <= now) {
+          res.writeHead(410, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: 'Pairing code expired. Generate a fresh code on your paired device.',
+            })
+          );
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ offer }));
         return;
       }
 
@@ -147,7 +316,59 @@ export function createPcDaemonServer(options: PcDaemonOptions = {}) {
       }
 
       if (req.method === 'POST' && (url === '/api/sync' || url === '/sync')) {
-        const body = await readJsonBody<{ notes?: Note[]; cursor?: string }>(req);
+        const body = await readJsonBody<{
+          notes?: Note[];
+          cursor?: string;
+          vaultId?: string;
+          vaultName?: string;
+          device?: DeviceProfile;
+          safeKeyFingerprint?: string;
+        }>(req);
+
+        const syncedAt = Date.now();
+        let meta = readVaultMeta();
+
+        if (meta && body.vaultId && body.vaultId !== meta.vaultId) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: 'VAULT_MISMATCH',
+              daemonVaultId: meta.vaultId,
+              daemonSafeKeyFingerprint: meta.safeKeyFingerprint,
+            })
+          );
+          return;
+        }
+
+        if (!meta && body.vaultId) {
+          meta = {
+            vaultId: body.vaultId,
+            vaultName: body.vaultName || 'My AOKnotes Vault',
+            createdAt: syncedAt,
+            safeKeyFingerprint: body.safeKeyFingerprint,
+            pairedDevices: body.device
+              ? [{ ...body.device, lastSyncedAt: syncedAt }]
+              : [],
+          };
+          writeVaultMeta(meta);
+        } else if (meta) {
+          let metaChanged = false;
+          if (!meta.safeKeyFingerprint && body.safeKeyFingerprint) {
+            meta = { ...meta, safeKeyFingerprint: body.safeKeyFingerprint };
+            metaChanged = true;
+          }
+          if (body.device && body.device.deviceId) {
+            meta = {
+              ...meta,
+              pairedDevices: upsertPairedDevice(meta.pairedDevices, body.device, syncedAt),
+            };
+            metaChanged = true;
+          }
+          if (metaChanged) {
+            writeVaultMeta(meta);
+          }
+        }
+
         const incomingNotes = body.notes ?? [];
         const existingNotes = readVaultNotes();
 
@@ -157,12 +378,13 @@ export function createPcDaemonServer(options: PcDaemonOptions = {}) {
         );
         writeVaultNotes(mergedNotes);
 
-        const syncedAt = Date.now();
         const cursor = `pc-cursor-${syncedAt}`;
 
         broadcastEvent('vault-synced', {
           syncedAt,
-          noteCount: mergedNotes.length,
+          noteCount: mergedNotes.filter((n) => n.status !== 'deleted').length,
+          vaultId: meta?.vaultId,
+          deviceId: body.device?.deviceId,
         });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -173,6 +395,7 @@ export function createPcDaemonServer(options: PcDaemonOptions = {}) {
             pushedCount,
             pulledCount,
             syncedAt,
+            vaultMeta: meta ?? undefined,
           })
         );
         return;
@@ -265,5 +488,10 @@ export function createPcDaemonServer(options: PcDaemonOptions = {}) {
     snapshotsDir,
     sharedDir,
     readVaultNotes,
+    readVaultMeta,
+    getActivePairingOfferCount: () => {
+      pruneExpiredOffers();
+      return pairingOffers.size;
+    },
   };
 }

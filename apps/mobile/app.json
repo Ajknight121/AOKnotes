@@ -19,7 +19,13 @@
     "plugins": [
       "expo-sqlite",
       "expo-secure-store",
-      "expo-local-authentication"
+      "expo-local-authentication",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow AOKnotes to scan QR codes to pair with your Personal PC or other devices."
+        }
+      ]
     ]
   }
 }

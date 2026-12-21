@@ -4,6 +4,8 @@ import {
   BackupTargetConfig,
   BackupTargetType,
   Note,
+  SyncVaultContext,
+  VaultIdentity,
   createBackupProvider,
 } from '@aoknotes/core';
 import {
@@ -11,6 +13,7 @@ import {
   Cloud,
   HardDrive,
   Laptop,
+  Link2,
   RefreshCw,
   Server,
   Shield,
@@ -21,6 +24,9 @@ import {
 interface BackupAndSyncModalProps {
   targets: BackupTargetConfig[];
   notes: Note[];
+  vaultIdentity: VaultIdentity;
+  syncContext: SyncVaultContext;
+  onOpenPairingModal: (tab?: 'pair' | 'join' | 'recovery') => void;
   onUpdateTargets: (nextTargets: BackupTargetConfig[]) => void;
   onApplySyncedNotes: (mergedNotes: Note[], result: BackupSyncResult) => void;
   onClose: () => void;
@@ -30,6 +36,9 @@ interface BackupAndSyncModalProps {
 export const BackupAndSyncModal: React.FC<BackupAndSyncModalProps> = ({
   targets,
   notes,
+  vaultIdentity,
+  syncContext,
+  onOpenPairingModal,
   onUpdateTargets,
   onApplySyncedNotes,
   onClose,
@@ -66,7 +75,7 @@ export const BackupAndSyncModal: React.FC<BackupAndSyncModalProps> = ({
     setBusyTargetId(target.id);
     try {
       const provider = createBackupProvider(target);
-      const outcome = await provider.syncDelta(notes, target.lastSyncCursor);
+      const outcome = await provider.syncDelta(notes, target.lastSyncCursor, syncContext);
       setLastResults((prev) => ({ ...prev, [target.id]: outcome.result }));
       updateTargetField(target.id, {
         lastSyncedAt: outcome.result.syncedAt,
@@ -222,6 +231,15 @@ export const BackupAndSyncModal: React.FC<BackupAndSyncModalProps> = ({
                 {busyTargetId === `${pcTarget.id}-snapshot`
                   ? 'Creating Snapshot...'
                   : 'One-Time Full Backup Snapshot'}
+              </button>
+
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => onOpenPairingModal('pair')}
+              >
+                <Link2 size={14} />
+                Pair Device / Recovery Key ({vaultIdentity.pairedDevices.length})
               </button>
 
               {lastResults[pcTarget.id]?.snapshotPath && (

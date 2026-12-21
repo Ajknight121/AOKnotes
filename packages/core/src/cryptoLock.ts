@@ -1,4 +1,11 @@
 import { Note, SafeConfig } from './types';
+import { advanceHlcTimestamp } from './hlc';
+import {
+  aes256GcmDecrypt,
+  aes256GcmEncrypt,
+  pbkdf2Sha256,
+  sha256,
+} from './pureCrypto';
 
 /**
  * Unified "Safe" Vault Encryption & Session Manager.
@@ -6,6 +13,9 @@ import { Note, SafeConfig } from './types';
  * Design:
  * - All locked notes are grouped together in the "Safe" (`note.lock.inSafe === true`).
  * - A single 256-bit Safe Master Key encrypts all notes in the Safe using AES-256-GCM.
+ * - Uses native Web Crypto SubtleCrypto when available (HTTPS Web, localhost, Node.js),
+ *   and seamlessly falls back to a byte-for-byte identical pure-TypeScript PBKDF2-SHA256
+ *   & AES-256-GCM engine on React Native / Expo Hermes and non-HTTPS LAN dev contexts.
  * - When the user first locks a note, if no Safe PIN exists yet, they are prompted to create a Safe PIN
  *   (and optionally enable Biometrics).
  * - Unlocking the Safe requires ONLY ONE login (via PIN or Biometrics), which unwraps the
@@ -16,6 +26,11 @@ import { Note, SafeConfig } from './types';
 
 const SAFE_VERIFICATION_PLAINTEXT = 'AOK_SAFE_VERIFIED_V1';
 const PBKDF2_ITERATIONS = 100_000;
+const FALLBACK_KEY_MARKER = '__aokFallbackRawKeyBytes';
+
+interface FallbackCryptoKey extends CryptoKey {
+  readonly [FALLBACK_KEY_MARKER]: Uint8Array;
+}
 
 export interface BiometricKeyringAdapter {
   isAvailable(): Promise<boolean>;
@@ -24,11 +39,31 @@ export interface BiometricKeyringAdapter {
   clearBiometricKey(biometricKeyId?: string): Promise<void>;
 }
 
-function getSubtle(): SubtleCrypto {
+function getSubtleOrNull(): SubtleCrypto | null {
   if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.subtle) {
     return globalThis.crypto.subtle;
   }
-  throw new Error('Web Crypto SubtleCrypto API is required for Safe encryption.');
+  return null;
+}
+
+function createFallbackCryptoKey(rawBytes: Uint8Array): CryptoKey {
+  const copy = new Uint8Array(rawBytes);
+  const handle = {
+    type: 'secret',
+    extractable: true,
+    algorithm: { name: 'AES-GCM', length: 256 },
+    usages: ['encrypt', 'decrypt'],
+    [FALLBACK_KEY_MARKER]: copy,
+  } as unknown as FallbackCryptoKey;
+  return handle;
+}
+
+function getFallbackRawBytes(key: CryptoKey): Uint8Array | null {
+  const candidate = key as unknown as Partial<FallbackCryptoKey>;
+  if (candidate && candidate[FALLBACK_KEY_MARKER] instanceof Uint8Array) {
+    return candidate[FALLBACK_KEY_MARKER];
+  }
+  return null;
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -48,50 +83,176 @@ export function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
-function randomBytes(length: number): Uint8Array {
+let fallbackPrngCounter = 0;
+let customSecureRandomProvider: ((length: number) => Uint8Array) | null = null;
+
+/**
+ * Registers a platform CSPRNG (e.g. `expo-crypto` `getRandomBytes` on React Native)
+ * so random keys, salts, and IVs always use hardware entropy even when
+ * `globalThis.crypto.getRandomValues` is unavailable.
+ */
+export function registerSecureRandomProvider(
+  provider: ((length: number) => Uint8Array) | null
+): void {
+  customSecureRandomProvider = provider;
+}
+
+export function generateSecureRandomBytes(length: number): Uint8Array {
+  if (customSecureRandomProvider) {
+    const provided = customSecureRandomProvider(length);
+    if (provided && provided.length === length) {
+      return provided;
+    }
+  }
   const arr = new Uint8Array(length);
-  globalThis.crypto.getRandomValues(arr);
-  return arr;
+  if (
+    typeof globalThis.crypto !== 'undefined' &&
+    typeof globalThis.crypto.getRandomValues === 'function'
+  ) {
+    globalThis.crypto.getRandomValues(arr);
+    return arr;
+  }
+
+  // Emergency fallback SHA-256 entropy pool when no CSPRNG is available
+  const out = new Uint8Array(length);
+  let filled = 0;
+  while (filled < length) {
+    fallbackPrngCounter++;
+    const seedStr = `${Date.now()}:${fallbackPrngCounter}:${Math.random()}:${Math.random()}`;
+    const digest = sha256(new TextEncoder().encode(seedStr));
+    const take = Math.min(digest.length, length - filled);
+    out.set(digest.subarray(0, take), filled);
+    filled += take;
+  }
+  return out;
+}
+
+function randomBytes(length: number): Uint8Array {
+  return generateSecureRandomBytes(length);
+}
+
+/**
+ * Computes a non-secret 16-char hex fingerprint (first 8 bytes of SHA-256) of a 256-bit Safe Master Key.
+ * Used to verify paired devices share the exact same Safe key without exposing any key material.
+ */
+export function computeSafeKeyFingerprint(rawMasterKeyBase64: string): string {
+  const keyBytes = base64ToBytes(rawMasterKeyBase64);
+  const digest = sha256(keyBytes);
+  let hex = '';
+  for (let i = 0; i < 8; i++) {
+    hex += digest[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/**
+ * Derives a 256-bit AES-GCM CryptoKey from an arbitrary secret string + salt via PBKDF2-HMAC-SHA256.
+ * Uses native Web Crypto when available and falls back seamlessly to pureCrypto.ts.
+ */
+export async function derivePbkdf2AesKey(
+  secret: string,
+  salt: Uint8Array,
+  iterations = PBKDF2_ITERATIONS
+): Promise<CryptoKey> {
+  const subtle = getSubtleOrNull();
+  const pinBytes = new TextEncoder().encode(secret);
+
+  if (subtle) {
+    const baseKey = await subtle.importKey(
+      'raw',
+      pinBytes,
+      { name: 'PBKDF2' },
+      false,
+      ['deriveKey']
+    );
+    return subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: salt as BufferSource,
+        iterations,
+        hash: 'SHA-256',
+      },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  const derivedRaw = pbkdf2Sha256(pinBytes, salt, iterations, 32);
+  return createFallbackCryptoKey(derivedRaw);
 }
 
 async function derivePinKeyEncryptionKey(pin: string, salt: Uint8Array): Promise<CryptoKey> {
-  const subtle = getSubtle();
-  const encoder = new TextEncoder();
-  const baseKey = await subtle.importKey(
-    'raw',
-    encoder.encode(pin),
-    { name: 'PBKDF2' },
-    false,
-    ['deriveKey']
-  );
-  return subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: salt as BufferSource,
-      iterations: PBKDF2_ITERATIONS,
-      hash: 'SHA-256',
-    },
-    baseKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
+  return derivePbkdf2AesKey(pin, salt, PBKDF2_ITERATIONS);
+}
+
+export async function aesGcmEncryptBytes(
+  key: CryptoKey,
+  iv: Uint8Array,
+  plaintext: Uint8Array
+): Promise<Uint8Array> {
+  const fallbackRaw = getFallbackRawBytes(key);
+  const subtle = getSubtleOrNull();
+  if (subtle && !fallbackRaw) {
+    const buf = await subtle.encrypt(
+      { name: 'AES-GCM', iv: iv as BufferSource },
+      key,
+      plaintext as BufferSource
+    );
+    return new Uint8Array(buf);
+  }
+  if (!fallbackRaw) {
+    throw new Error('Unable to extract raw key bytes without SubtleCrypto.');
+  }
+  return aes256GcmEncrypt(fallbackRaw, iv, plaintext);
+}
+
+export async function aesGcmDecryptBytes(
+  key: CryptoKey,
+  iv: Uint8Array,
+  ciphertext: Uint8Array
+): Promise<Uint8Array> {
+  const fallbackRaw = getFallbackRawBytes(key);
+  const subtle = getSubtleOrNull();
+  if (subtle && !fallbackRaw) {
+    const buf = await subtle.decrypt(
+      { name: 'AES-GCM', iv: iv as BufferSource },
+      key,
+      ciphertext as BufferSource
+    );
+    return new Uint8Array(buf);
+  }
+  if (!fallbackRaw) {
+    throw new Error('Unable to extract raw key bytes without SubtleCrypto.');
+  }
+  return aes256GcmDecrypt(fallbackRaw, iv, ciphertext);
 }
 
 export async function importRawMasterKey(rawMasterKeyBase64: string): Promise<CryptoKey> {
-  const subtle = getSubtle();
   const rawBytes = base64ToBytes(rawMasterKeyBase64);
-  return subtle.importKey(
-    'raw',
-    rawBytes as BufferSource,
-    { name: 'AES-GCM', length: 256 },
-    true,
-    ['encrypt', 'decrypt']
-  );
+  const subtle = getSubtleOrNull();
+  if (subtle) {
+    return subtle.importKey(
+      'raw',
+      rawBytes as BufferSource,
+      { name: 'AES-GCM', length: 256 },
+      true,
+      ['encrypt', 'decrypt']
+    );
+  }
+  return createFallbackCryptoKey(rawBytes);
 }
 
 export async function exportRawMasterKey(masterKey: CryptoKey): Promise<string> {
-  const subtle = getSubtle();
+  const fallbackRaw = getFallbackRawBytes(masterKey);
+  if (fallbackRaw) {
+    return bytesToBase64(fallbackRaw);
+  }
+  const subtle = getSubtleOrNull();
+  if (!subtle) {
+    throw new Error('Unable to export SubtleCrypto key without SubtleCrypto.');
+  }
   const raw = await subtle.exportKey('raw', masterKey);
   return bytesToBase64(new Uint8Array(raw));
 }
@@ -100,16 +261,11 @@ export async function encryptStringWithMasterKey(
   plaintext: string,
   masterKey: CryptoKey
 ): Promise<{ cipherBase64: string; ivBase64: string }> {
-  const subtle = getSubtle();
   const iv = randomBytes(12);
   const encoded = new TextEncoder().encode(plaintext);
-  const cipherBuf = await subtle.encrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    masterKey,
-    encoded
-  );
+  const cipherBytes = await aesGcmEncryptBytes(masterKey, iv, encoded);
   return {
-    cipherBase64: bytesToBase64(new Uint8Array(cipherBuf)),
+    cipherBase64: bytesToBase64(cipherBytes),
     ivBase64: bytesToBase64(iv),
   };
 }
@@ -119,46 +275,50 @@ export async function decryptStringWithMasterKey(
   ivBase64: string,
   masterKey: CryptoKey
 ): Promise<string> {
-  const subtle = getSubtle();
   const iv = base64ToBytes(ivBase64);
   const cipherBytes = base64ToBytes(cipherBase64);
-  const plainBuf = await subtle.decrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    masterKey,
-    cipherBytes as BufferSource
-  );
-  return new TextDecoder().decode(plainBuf);
+  const plainBytes = await aesGcmDecryptBytes(masterKey, iv, cipherBytes);
+  return new TextDecoder().decode(plainBytes);
 }
 
 /**
- * Sets up the Safe for the first time when a user locks their first page or configures a PIN.
- * Returns both the persisted `SafeConfig` and the unlocked `CryptoKey` for the current session.
+ * Wraps an EXISTING 256-bit Safe Master Key (received from Device Pairing or an Offline Recovery Key)
+ * using THIS device's own independent local PIN (and optionally THIS device's hardware biometrics).
+ *
+ * Each paired device has its own `SafeConfig`, `pinSalt`, local PIN, and biometrics while sharing
+ * the underlying 256-bit Safe Master Key so E2E-encrypted Safe notes decrypt cleanly everywhere.
  */
-export async function setupSafePin(
-  newPin: string,
+export async function wrapExistingMasterKeyWithPin(
+  rawMasterKeyBase64: string,
+  newLocalPin: string,
   options?: {
     enableBiometrics?: boolean;
     biometricAdapter?: BiometricKeyringAdapter;
   }
-): Promise<{ config: SafeConfig; sessionMasterKey: CryptoKey; rawMasterKeyBase64: string }> {
-  if (!newPin || newPin.trim().length < 4) {
+): Promise<{
+  config: SafeConfig;
+  sessionMasterKey: CryptoKey;
+  rawMasterKeyBase64: string;
+  safeKeyFingerprint: string;
+}> {
+  if (!newLocalPin || newLocalPin.trim().length < 4) {
     throw new Error('Safe PIN must be at least 4 characters.');
   }
 
-  const subtle = getSubtle();
-  const rawMasterKey = randomBytes(32);
-  const rawMasterKeyBase64 = bytesToBase64(rawMasterKey);
-  const sessionMasterKey = await importRawMasterKey(rawMasterKeyBase64);
+  const rawMasterKey = base64ToBytes(rawMasterKeyBase64);
+  if (rawMasterKey.length !== 32) {
+    throw new Error('Invalid Safe Master Key: expected 32 bytes (256-bit key).');
+  }
+
+  const normalizedKeyBase64 = bytesToBase64(rawMasterKey);
+  const safeKeyFingerprint = computeSafeKeyFingerprint(normalizedKeyBase64);
+  const sessionMasterKey = await importRawMasterKey(normalizedKeyBase64);
 
   const pinSalt = randomBytes(16);
-  const pinKek = await derivePinKeyEncryptionKey(newPin, pinSalt);
+  const pinKek = await derivePinKeyEncryptionKey(newLocalPin, pinSalt);
   const wrapIv = randomBytes(12);
 
-  const wrappedBuf = await subtle.encrypt(
-    { name: 'AES-GCM', iv: wrapIv as BufferSource },
-    pinKek,
-    rawMasterKey as BufferSource
-  );
+  const wrappedBytes = await aesGcmEncryptBytes(pinKek, wrapIv, rawMasterKey);
 
   const verification = await encryptStringWithMasterKey(
     SAFE_VERIFICATION_PLAINTEXT,
@@ -171,7 +331,9 @@ export async function setupSafePin(
   if (options?.enableBiometrics && options.biometricAdapter) {
     const available = await options.biometricAdapter.isAvailable();
     if (available) {
-      biometricKeyId = await options.biometricAdapter.saveMasterKeyForBiometrics(rawMasterKeyBase64);
+      biometricKeyId = await options.biometricAdapter.saveMasterKeyForBiometrics(
+        normalizedKeyBase64
+      );
       biometricsEnabled = true;
     }
   }
@@ -180,15 +342,46 @@ export async function setupSafePin(
     isConfigured: true,
     pinSalt: bytesToBase64(pinSalt),
     wrappedMasterKeyIv: bytesToBase64(wrapIv),
-    wrappedMasterKey: bytesToBase64(new Uint8Array(wrappedBuf)),
+    wrappedMasterKey: bytesToBase64(wrappedBytes),
     verificationCipher: verification.cipherBase64,
     verificationIv: verification.ivBase64,
     biometricsEnabled,
     biometricKeyId,
+    safeKeyFingerprint,
     updatedAt: Date.now(),
   };
 
-  return { config, sessionMasterKey, rawMasterKeyBase64 };
+  return {
+    config,
+    sessionMasterKey,
+    rawMasterKeyBase64: normalizedKeyBase64,
+    safeKeyFingerprint,
+  };
+}
+
+/**
+ * Sets up the Safe for the first time when a user locks their first page or configures a PIN.
+ * Returns both the persisted `SafeConfig` and the unlocked `CryptoKey` for the current session.
+ */
+export async function setupSafePin(
+  newPin: string,
+  options?: {
+    enableBiometrics?: boolean;
+    biometricAdapter?: BiometricKeyringAdapter;
+  }
+): Promise<{
+  config: SafeConfig;
+  sessionMasterKey: CryptoKey;
+  rawMasterKeyBase64: string;
+  safeKeyFingerprint: string;
+}> {
+  if (!newPin || newPin.trim().length < 4) {
+    throw new Error('Safe PIN must be at least 4 characters.');
+  }
+
+  const rawMasterKey = randomBytes(32);
+  const rawMasterKeyBase64 = bytesToBase64(rawMasterKey);
+  return wrapExistingMasterKeyWithPin(rawMasterKeyBase64, newPin, options);
 }
 
 /**
@@ -202,19 +395,14 @@ export async function unlockSafeSessionWithPin(
     throw new Error('Safe PIN has not been configured yet.');
   }
 
-  const subtle = getSubtle();
   const pinSalt = base64ToBytes(config.pinSalt);
   const wrapIv = base64ToBytes(config.wrappedMasterKeyIv);
   const wrappedBytes = base64ToBytes(config.wrappedMasterKey);
 
   try {
     const pinKek = await derivePinKeyEncryptionKey(pin, pinSalt);
-    const rawMasterBuf = await subtle.decrypt(
-      { name: 'AES-GCM', iv: wrapIv as BufferSource },
-      pinKek,
-      wrappedBytes as BufferSource
-    );
-    const rawMasterKeyBase64 = bytesToBase64(new Uint8Array(rawMasterBuf));
+    const rawMasterBytes = await aesGcmDecryptBytes(pinKek, wrapIv, wrappedBytes);
+    const rawMasterKeyBase64 = bytesToBase64(rawMasterBytes);
     const sessionMasterKey = await importRawMasterKey(rawMasterKeyBase64);
 
     const check = await decryptStringWithMasterKey(
@@ -300,18 +488,18 @@ export async function changeOrResetSafePin(
     throw new Error('Current PIN or unlocked Safe session is required to change PIN.');
   }
 
-  const subtle = getSubtle();
   const rawMasterKeyBase64 = await exportRawMasterKey(sessionMasterKey);
   const rawMasterKeyBytes = base64ToBytes(rawMasterKeyBase64);
+  const safeKeyFingerprint = computeSafeKeyFingerprint(rawMasterKeyBase64);
 
   const newPinSalt = randomBytes(16);
   const newPinKek = await derivePinKeyEncryptionKey(newPin, newPinSalt);
   const newWrapIv = randomBytes(12);
 
-  const wrappedBuf = await subtle.encrypt(
-    { name: 'AES-GCM', iv: newWrapIv as BufferSource },
+  const wrappedBytes = await aesGcmEncryptBytes(
     newPinKek,
-    rawMasterKeyBytes as BufferSource
+    newWrapIv,
+    rawMasterKeyBytes
   );
 
   const updatedConfig: SafeConfig = {
@@ -319,8 +507,9 @@ export async function changeOrResetSafePin(
     isConfigured: true,
     pinSalt: bytesToBase64(newPinSalt),
     wrappedMasterKeyIv: bytesToBase64(newWrapIv),
-    wrappedMasterKey: bytesToBase64(new Uint8Array(wrappedBuf)),
+    wrappedMasterKey: bytesToBase64(wrappedBytes),
     biometricsEnabled: options.enableBiometrics ?? currentConfig.biometricsEnabled,
+    safeKeyFingerprint,
     updatedAt: Date.now(),
   };
 
@@ -332,7 +521,9 @@ export async function changeOrResetSafePin(
  */
 export async function moveNoteToSafe(
   note: Note,
-  sessionMasterKey: CryptoKey
+  sessionMasterKey: CryptoKey,
+  deviceId?: string,
+  now = Date.now()
 ): Promise<Note> {
   if (note.lock.inSafe && note.lock.isEncryptedAtRest) {
     return note;
@@ -343,7 +534,8 @@ export async function moveNoteToSafe(
     ...note,
     content: encryptedBody.cipherBase64,
     preview: '🔒 Protected in Safe',
-    updatedAt: Date.now(),
+    updatedAt: now,
+    hlcTimestamp: advanceHlcTimestamp(deviceId ?? note.deviceId, note.hlcTimestamp, now),
     lock: {
       inSafe: true,
       isEncryptedAtRest: true,
@@ -410,7 +602,9 @@ export async function encryptSafeNoteForStorage(
  */
 export async function removeNoteFromSafe(
   note: Note,
-  sessionMasterKey: CryptoKey
+  sessionMasterKey: CryptoKey,
+  deviceId?: string,
+  now = Date.now()
 ): Promise<Note> {
   const decrypted = note.lock.isEncryptedAtRest
     ? await decryptSafeNoteForSession(note, sessionMasterKey)
@@ -419,11 +613,56 @@ export async function removeNoteFromSafe(
   return {
     ...decrypted,
     preview: decrypted.content.slice(0, 140),
-    updatedAt: Date.now(),
+    updatedAt: now,
+    hlcTimestamp: advanceHlcTimestamp(deviceId ?? note.deviceId, note.hlcTimestamp, now),
     lock: {
       inSafe: false,
       isEncryptedAtRest: false,
       iv: undefined,
     },
   };
+}
+
+/**
+ * Re-encrypts all Safe notes encrypted under `oldMasterKey` with `newMasterKey`, advancing each
+ * migrated note's HLC timestamp so the updated ciphertext propagates cleanly on sync.
+ *
+ * Used for:
+ * 1. Merging a device's pre-existing local Safe into a newly paired Vault's shared Safe Master Key.
+ * 2. Rotating the Vault's Safe Master Key if a device is lost or compromised.
+ */
+export async function reencryptSafeNotesWithNewMasterKey(
+  notes: Note[],
+  oldMasterKey: CryptoKey,
+  newMasterKey: CryptoKey,
+  deviceId?: string,
+  now = Date.now()
+): Promise<{ notes: Note[]; migratedCount: number }> {
+  const result: Note[] = [];
+  let migratedCount = 0;
+
+  for (const note of notes) {
+    if (!note.lock.inSafe || note.status === 'deleted') {
+      result.push(note);
+      continue;
+    }
+
+    try {
+      const decrypted = note.lock.isEncryptedAtRest
+        ? await decryptSafeNoteForSession(note, oldMasterKey)
+        : note;
+      const reencrypted = await encryptSafeNoteForStorage(decrypted, newMasterKey);
+      result.push({
+        ...reencrypted,
+        updatedAt: now,
+        hlcTimestamp: advanceHlcTimestamp(deviceId ?? note.deviceId, note.hlcTimestamp, now),
+      });
+      migratedCount++;
+    } catch {
+      // Leave notes that were already encrypted under another key untouched
+      result.push(note);
+    }
+  }
+
+  return { notes: result, migratedCount };
 }

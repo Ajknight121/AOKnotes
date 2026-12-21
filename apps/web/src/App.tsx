@@ -2,20 +2,29 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BackupSyncResult,
   BackupTargetConfig,
+  DeviceProfile,
   NOTE_PALETTE_COLORS,
   Note,
   NoteSearchResult,
   PersonalPcSyncProvider,
   SafeConfig,
+  SyncVaultContext,
+  VaultIdentity,
+  VaultMismatchError,
   advanceHlcTimestamp,
   changeOrResetSafePin,
   createBackupProvider,
+  createLocalDeviceProfile,
   createNewNote,
+  createVaultIdentity,
   decryptSafeNoteForSession,
+  deriveCloudSyncSubkey,
   encryptSafeNoteForStorage,
+  exportRawMasterKey,
   formatMatchCountLabel,
   isSearchQueryActive,
   moveNoteToSafe,
+  permanentlyDeleteNoteTombstone,
   processSnoozeAndTrashLifecycle,
   recordNoteVersionAndCompact,
   removeNoteFromSafe,
@@ -31,6 +40,7 @@ import {
   Cloud,
   FileText,
   Laptop,
+  Link2,
   Lock,
   Pin,
   Plus,
@@ -48,6 +58,8 @@ import {
   flushNotesOnAppExit,
   loadAllLocalNotes,
   loadMetaValue,
+  loadOrCreateDeviceProfile,
+  loadOrCreateVaultIdentity,
   saveAllLocalNotes,
   saveMetaValue,
 } from './storage/db.js';
@@ -58,6 +70,7 @@ import { SafeVaultView } from './components/SafeVaultView.js';
 import { FirstTimePinModal } from './components/FirstTimePinModal.js';
 import { SettingsModal } from './components/SettingsModal.js';
 import { BackupAndSyncModal } from './components/BackupAndSyncModal.js';
+import { DevicePairingModal } from './components/DevicePairingModal.js';
 import { TrashAndSnoozeView } from './components/TrashAndSnoozeView.js';
 
 type ActiveTab = 'notes' | 'safe' | 'trash';
@@ -66,6 +79,15 @@ export const App: React.FC = () => {
   const [notes, setNotes] = useState<Note[]>([]);
   const [safeConfig, setSafeConfig] = useState<SafeConfig>(DEFAULT_SAFE_CONFIG);
   const [backupTargets, setBackupTargets] = useState<BackupTargetConfig[]>(DEFAULT_BACKUP_TARGETS);
+  const [deviceProfile, setDeviceProfile] = useState<DeviceProfile>(() =>
+    createLocalDeviceProfile('web', 'Web Browser')
+  );
+  const [vaultIdentity, setVaultIdentity] = useState<VaultIdentity>(() =>
+    createVaultIdentity(createLocalDeviceProfile('web', 'Web Browser'))
+  );
+  const [identityLoaded, setIdentityLoaded] = useState(false);
+  const [cloudSubkeyBase64, setCloudSubkeyBase64] = useState<string | undefined>(undefined);
+  const [vaultSyncAlert, setVaultSyncAlert] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('notes');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
@@ -82,6 +104,7 @@ export const App: React.FC = () => {
   const [historyNoteId, setHistoryNoteId] = useState<string | null>(null);
   const [showBackupModal, setShowBackupModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [pairingModalTab, setPairingModalTab] = useState<'pair' | 'join' | 'recovery' | null>(null);
   const [pendingFirstLockNote, setPendingFirstLockNote] = useState<Note | null>(null);
   const [showFirstPinModal, setShowFirstPinModal] = useState(false);
 
@@ -110,14 +133,19 @@ export const App: React.FC = () => {
   // Initial Load from Local IndexedDB
   useEffect(() => {
     void (async () => {
-      const [loadedNotes, loadedSafe, loadedTargets] = await Promise.all([
+      const loadedDevice = await loadOrCreateDeviceProfile();
+      const [loadedNotes, loadedSafe, loadedTargets, loadedVault] = await Promise.all([
         loadAllLocalNotes(),
         loadMetaValue<SafeConfig>('safeConfig'),
         loadMetaValue<BackupTargetConfig[]>('backupTargets'),
+        loadOrCreateVaultIdentity(loadedDevice),
       ]);
+      setDeviceProfile(loadedDevice);
+      setVaultIdentity(loadedVault);
       setNotes(loadedNotes);
       if (loadedSafe) setSafeConfig(loadedSafe);
       if (loadedTargets && loadedTargets.length > 0) setBackupTargets(loadedTargets);
+      setIdentityLoaded(true);
     })();
   }, []);
 
@@ -163,10 +191,39 @@ export const App: React.FC = () => {
     };
   }, [quickTitle, quickContent, quickColor]);
 
+  const syncContext = useMemo<SyncVaultContext>(
+    () => ({
+      vaultId: vaultIdentity.vaultId,
+      vaultName: vaultIdentity.vaultName,
+      device: deviceProfile,
+      safeKeyFingerprint: safeConfig.safeKeyFingerprint,
+      cloudSubkeyBase64,
+    }),
+    [
+      vaultIdentity.vaultId,
+      vaultIdentity.vaultName,
+      deviceProfile,
+      safeConfig.safeKeyFingerprint,
+      cloudSubkeyBase64,
+    ]
+  );
+
+  const syncContextRef = useRef<SyncVaultContext>(syncContext);
+  syncContextRef.current = syncContext;
+
+  const updateVaultIdentity = useCallback((nextVault: VaultIdentity) => {
+    setVaultIdentity(nextVault);
+    void saveMetaValue('vaultIdentity', nextVault);
+  }, []);
+
   // Snooze-Delete & Trash Watchdog (checks every 1s to bring back snooze-deleted notes automatically)
   useEffect(() => {
     const interval = setInterval(() => {
-      const report = processSnoozeAndTrashLifecycle(notesRef.current, Date.now());
+      const report = processSnoozeAndTrashLifecycle(
+        notesRef.current,
+        Date.now(),
+        deviceProfile.deviceId
+      );
       if (report.changed) {
         persistNotes(report.notes);
         if (report.restoredFromSnooze.length > 0) {
@@ -178,10 +235,11 @@ export const App: React.FC = () => {
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [persistNotes, notify]);
+  }, [persistNotes, notify, deviceProfile.deviceId]);
 
-  // Automatic Background Sync with Personal PC while PC Daemon is running
+  // Automatic Background Sync + Live SSE Trigger with Personal PC while PC Daemon is running
   useEffect(() => {
+    if (!identityLoaded) return;
     const pcTarget = backupTargets.find((t) => t.type === 'pc-local');
     if (!pcTarget || !pcTarget.autoSyncWhenAvailable) {
       setPcAutoSyncOnline(false);
@@ -195,35 +253,96 @@ export const App: React.FC = () => {
       const status = await provider.testConnection();
       if (cancelled) return;
       setPcAutoSyncOnline(status.online);
-      if (status.online) {
-        try {
-          const outcome = await provider.syncDelta(notesRef.current, pcTarget.lastSyncCursor);
-          if (!cancelled && outcome.result.pulledCount > 0) {
-            persistNotes(outcome.mergedNotes);
+      if (!status.online) return;
+
+      try {
+        const outcome = await provider.syncDelta(
+          notesRef.current,
+          pcTarget.lastSyncCursor,
+          syncContextRef.current
+        );
+        if (cancelled) return;
+
+        if (outcome.vaultMeta) {
+          updateVaultIdentity(outcome.vaultMeta);
+          if (
+            outcome.vaultMeta.safeKeyFingerprint &&
+            syncContextRef.current.safeKeyFingerprint &&
+            outcome.vaultMeta.safeKeyFingerprint !== syncContextRef.current.safeKeyFingerprint
+          ) {
+            setVaultSyncAlert(
+              'Safe key mismatch detected with Personal PC. Open Device Pairing to merge or link your Safe key.'
+            );
+          } else {
+            setVaultSyncAlert(null);
           }
-        } catch {
-          // ignore transient LAN hiccup
+        } else {
+          setVaultSyncAlert(null);
+        }
+
+        if (outcome.result.pulledCount > 0) {
+          persistNotes(outcome.mergedNotes);
+        }
+      } catch (err) {
+        if (!cancelled && err instanceof VaultMismatchError) {
+          setVaultSyncAlert(
+            `Personal PC holds a different vault (${err.daemonVaultId}). Pair this browser or enter your Recovery Key to join it.`
+          );
         }
       }
     };
 
     void pollAutoSync();
     const timer = setInterval(pollAutoSync, 12_000);
+
+    // Subscribe to PC Daemon SSE for near-instant cross-device updates
+    let eventSource: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      try {
+        const sseUrl = `${pcTarget.endpointUrl.replace(/\/+$/, '')}/api/events`;
+        eventSource = new EventSource(sseUrl);
+        eventSource.addEventListener('vault-synced', (evt) => {
+          try {
+            const payload = JSON.parse((evt as MessageEvent).data) as { deviceId?: string };
+            if (payload.deviceId && payload.deviceId === deviceProfile.deviceId) {
+              return;
+            }
+          } catch {
+            // trigger sync anyway
+          }
+          void pollAutoSync();
+        });
+      } catch {
+        // fallback cleanly to 12s interval polling
+      }
+    }
+
     return () => {
       cancelled = true;
       clearInterval(timer);
+      eventSource?.close();
     };
-  }, [backupTargets, persistNotes]);
+  }, [identityLoaded, backupTargets, persistNotes, updateVaultIdentity, deviceProfile.deviceId]);
 
-  // Decrypt all Safe notes in memory whenever `safeSessionKey` is unlocked
+  // Decrypt all Safe notes in memory & derive Cloud E2EE subkey whenever `safeSessionKey` is unlocked
   useEffect(() => {
     if (!safeSessionKey) {
       setDecryptedSafeCache({});
+      setCloudSubkeyBase64(undefined);
       return;
     }
 
     let active = true;
     void (async () => {
+      try {
+        const rawKey = await exportRawMasterKey(safeSessionKey);
+        if (active) {
+          setCloudSubkeyBase64(deriveCloudSyncSubkey(rawKey));
+        }
+      } catch {
+        // ignore subkey derivation failure
+      }
+
       const cache: Record<string, Note> = {};
       for (const n of notes) {
         if (n.lock.inSafe && n.status === 'active') {
@@ -255,6 +374,7 @@ export const App: React.FC = () => {
       content: quickContent,
       color: quickColor,
       inSafe,
+      deviceId: deviceProfile.deviceId,
     });
 
     if (inSafe && safeSessionKey) {
@@ -322,7 +442,7 @@ export const App: React.FC = () => {
           pinned: updates.pinned ?? existing.pinned,
           tags: updates.tags ?? existing.tags,
           updatedAt: now,
-          hlcTimestamp: advanceHlcTimestamp(existing.deviceId, existing.hlcTimestamp, now),
+          hlcTimestamp: advanceHlcTimestamp(deviceProfile.deviceId, existing.hlcTimestamp, now),
           versions: nextVersions,
         };
 
@@ -336,7 +456,7 @@ export const App: React.FC = () => {
         persistNotes(nextList);
       })();
     },
-    [decryptedSafeCache, persistNotes, safeSessionKey]
+    [decryptedSafeCache, persistNotes, safeSessionKey, deviceProfile.deviceId]
   );
 
   // Move note to/from Safe (with First-Time PIN prompt if Safe isn't configured yet!)
@@ -353,7 +473,7 @@ export const App: React.FC = () => {
         setActiveTab('safe');
         return;
       }
-      const unlockedNote = await removeNoteFromSafe(note, safeSessionKey);
+      const unlockedNote = await removeNoteFromSafe(note, safeSessionKey, deviceProfile.deviceId);
       const next = notesRef.current.map((n) => (n.id === note.id ? unlockedNote : n));
       persistNotes(next);
       notify(`Moved "${unlockedNote.title || 'Note'}" out of Safe to main board.`);
@@ -369,7 +489,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    const encrypted = await moveNoteToSafe(note, safeSessionKey);
+    const encrypted = await moveNoteToSafe(note, safeSessionKey, deviceProfile.deviceId);
     const next = notesRef.current.map((n) => (n.id === note.id ? encrypted : n));
     persistNotes(next);
     setEditingNoteId(null);
@@ -383,11 +503,18 @@ export const App: React.FC = () => {
     });
     setSafeConfig(config);
     await saveMetaValue('safeConfig', config);
+    if (config.safeKeyFingerprint) {
+      updateVaultIdentity({ ...vaultIdentity, safeKeyFingerprint: config.safeKeyFingerprint });
+    }
     setSafeSessionKey(sessionMasterKey);
     setShowFirstPinModal(false);
 
     if (pendingFirstLockNote) {
-      const encrypted = await moveNoteToSafe(pendingFirstLockNote, sessionMasterKey);
+      const encrypted = await moveNoteToSafe(
+        pendingFirstLockNote,
+        sessionMasterKey,
+        deviceProfile.deviceId
+      );
       const next = notesRef.current.map((n) =>
         n.id === pendingFirstLockNote.id ? encrypted : n
       );
@@ -406,7 +533,11 @@ export const App: React.FC = () => {
     setSafeSessionKey(sessionMasterKey);
 
     if (pendingFirstLockNote) {
-      const encrypted = await moveNoteToSafe(pendingFirstLockNote, sessionMasterKey);
+      const encrypted = await moveNoteToSafe(
+        pendingFirstLockNote,
+        sessionMasterKey,
+        deviceProfile.deviceId
+      );
       const next = notesRef.current.map((n) =>
         n.id === pendingFirstLockNote.id ? encrypted : n
       );
@@ -446,18 +577,21 @@ export const App: React.FC = () => {
     );
     setSafeConfig(config);
     await saveMetaValue('safeConfig', config);
+    if (config.safeKeyFingerprint) {
+      updateVaultIdentity({ ...vaultIdentity, safeKeyFingerprint: config.safeKeyFingerprint });
+    }
     setSafeSessionKey(sessionMasterKey);
     notify('Safe PIN updated in Settings.');
   };
 
   const handleSoftDelete = (note: Note) => {
-    const trashed = softDeleteNote(note);
+    const trashed = softDeleteNote(note, Date.now(), deviceProfile.deviceId);
     persistNotes(notesRef.current.map((n) => (n.id === note.id ? trashed : n)));
     notify(`Moved "${note.title || 'Note'}" to Recently Deleted.`);
   };
 
   const handleSnoozeDelete = (note: Note, snoozeUntil: number) => {
-    const snoozed = snoozeDeleteNote(note, snoozeUntil);
+    const snoozed = snoozeDeleteNote(note, snoozeUntil, Date.now(), deviceProfile.deviceId);
     persistNotes(notesRef.current.map((n) => (n.id === note.id ? snoozed : n)));
     const seconds = Math.round((snoozeUntil - Date.now()) / 1000);
     notify(
@@ -468,19 +602,101 @@ export const App: React.FC = () => {
   };
 
   const handleRestoreNote = (note: Note) => {
-    const restored = restoreDeletedNote(note);
+    const restored = restoreDeletedNote(note, Date.now(), deviceProfile.deviceId);
     persistNotes(notesRef.current.map((n) => (n.id === note.id ? restored : n)));
     notify(`Restored "${note.title || 'Note'}".`);
   };
 
   const handlePermanentDelete = (noteId: string) => {
-    persistNotes(notesRef.current.filter((n) => n.id !== noteId));
-    notify('Note permanently deleted.');
+    const now = Date.now();
+    persistNotes(
+      notesRef.current.map((n) =>
+        n.id === noteId ? permanentlyDeleteNoteTombstone(n, deviceProfile.deviceId, now) : n
+      )
+    );
+    notify('Note permanently deleted (tombstone synced across paired devices).');
   };
 
   const handleEmptyTrash = () => {
-    persistNotes(notesRef.current.filter((n) => n.status !== 'trashed'));
+    const now = Date.now();
+    persistNotes(
+      notesRef.current.map((n) =>
+        n.status === 'trashed' ? permanentlyDeleteNoteTombstone(n, deviceProfile.deviceId, now) : n
+      )
+    );
     notify('Emptied Recently Deleted.');
+  };
+
+  const handleCompletePairingJoin = async (params: {
+    nextVaultIdentity: VaultIdentity;
+    nextSafeConfig?: SafeConfig;
+    nextSessionMasterKey?: CryptoKey;
+    nextNotes?: Note[];
+    pcEndpointUrl?: string;
+    lanPairingToken?: string;
+  }) => {
+    updateVaultIdentity(params.nextVaultIdentity);
+
+    if (params.nextSafeConfig) {
+      setSafeConfig(params.nextSafeConfig);
+      await saveMetaValue('safeConfig', params.nextSafeConfig);
+    }
+    if (params.nextSessionMasterKey) {
+      setSafeSessionKey(params.nextSessionMasterKey);
+    }
+
+    const workingNotes = params.nextNotes ?? notesRef.current;
+    if (params.nextNotes) {
+      persistNotes(params.nextNotes);
+    }
+
+    let nextTargets = backupTargets;
+    if (params.pcEndpointUrl || params.lanPairingToken !== undefined) {
+      nextTargets = backupTargets.map((t) =>
+        t.type === 'pc-local'
+          ? {
+              ...t,
+              endpointUrl: params.pcEndpointUrl ?? t.endpointUrl,
+              pairingTokenOrApiKey:
+                params.lanPairingToken !== undefined
+                  ? params.lanPairingToken
+                  : t.pairingTokenOrApiKey,
+            }
+          : t
+      );
+      setBackupTargets(nextTargets);
+      await saveMetaValue('backupTargets', nextTargets);
+    }
+
+    setVaultSyncAlert(null);
+
+    // Immediately sync with Personal PC under the newly paired vault identity
+    const pcTarget = nextTargets.find((t) => t.type === 'pc-local');
+    if (pcTarget) {
+      try {
+        const provider = createBackupProvider(pcTarget);
+        const outcome = await provider.syncDelta(workingNotes, undefined, {
+          vaultId: params.nextVaultIdentity.vaultId,
+          vaultName: params.nextVaultIdentity.vaultName,
+          device: deviceProfile,
+          safeKeyFingerprint:
+            params.nextSafeConfig?.safeKeyFingerprint ??
+            params.nextVaultIdentity.safeKeyFingerprint,
+        });
+        persistNotes(outcome.mergedNotes);
+        if (outcome.vaultMeta) {
+          updateVaultIdentity(outcome.vaultMeta);
+        }
+        notify(
+          `Paired with Vault ${params.nextVaultIdentity.vaultId}! Synced ${outcome.result.pulledCount} note(s).`
+        );
+        return;
+      } catch {
+        // Pairing succeeded offline (e.g. Recovery Key); sync will run when PC Daemon is online
+      }
+    }
+
+    notify(`Linked to Vault ${params.nextVaultIdentity.vaultId} with your local Safe PIN!`);
   };
 
   const handleShareToDesktop = async (note: Note, format: 'md' | 'txt' | 'json') => {
@@ -606,9 +822,14 @@ export const App: React.FC = () => {
     return raw;
   }, [historyNoteId, notes, decryptedSafeCache]);
 
-  const totalCharsAcrossAllNotes = useMemo(
-    () => notes.reduce((sum, n) => sum + n.content.length, 0),
+  const visibleNotes = useMemo(
+    () => notes.filter((n) => n.status !== 'deleted'),
     [notes]
+  );
+
+  const totalCharsAcrossAllNotes = useMemo(
+    () => visibleNotes.reduce((sum, n) => sum + n.content.length, 0),
+    [visibleNotes]
   );
 
   return (
@@ -668,6 +889,15 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="icon-btn"
+            onClick={() => setPairingModalTab('pair')}
+            title="Pair Another Device (QR / Code) or View Recovery Key"
+          >
+            <Link2 size={19} />
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
             onClick={() => setShowSettingsModal(true)}
             title="Settings & Safe PIN Reset"
           >
@@ -675,6 +905,19 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {vaultSyncAlert && (
+        <div className="vault-alert-strip">
+          <span>⚠️ {vaultSyncAlert}</span>
+          <button
+            type="button"
+            className="btn-primary btn-xs"
+            onClick={() => setPairingModalTab('join')}
+          >
+            Open Device Pairing
+          </button>
+        </div>
+      )}
 
       <div className="main-workspace">
         {/* Left Navigation Sidebar */}
@@ -955,14 +1198,40 @@ export const App: React.FC = () => {
         <BackupAndSyncModal
           targets={backupTargets}
           notes={notes}
+          vaultIdentity={vaultIdentity}
+          syncContext={syncContext}
+          onOpenPairingModal={(tab = 'pair') => {
+            setShowBackupModal(false);
+            setPairingModalTab(tab);
+          }}
           onUpdateTargets={(next) => {
             setBackupTargets(next);
             void saveMetaValue('backupTargets', next);
           }}
-          onApplySyncedNotes={(mergedNotes: Note[], _res: BackupSyncResult) => {
+          onApplySyncedNotes={(mergedNotes: Note[], res: BackupSyncResult) => {
             persistNotes(mergedNotes);
+            if (res.vaultMeta) {
+              updateVaultIdentity(res.vaultMeta);
+            }
           }}
           onClose={() => setShowBackupModal(false)}
+          notify={notify}
+        />
+      )}
+
+      {/* Vault Identity & Device Pairing Modal */}
+      {pairingModalTab && (
+        <DevicePairingModal
+          vaultIdentity={vaultIdentity}
+          deviceProfile={deviceProfile}
+          pcTarget={backupTargets.find((t) => t.type === 'pc-local') ?? DEFAULT_BACKUP_TARGETS[0]}
+          safeConfig={safeConfig}
+          safeSessionKey={safeSessionKey}
+          notes={notes}
+          biometricAdapter={biometricAdapter}
+          initialTab={pairingModalTab}
+          onCompletePairingJoin={handleCompletePairingJoin}
+          onClose={() => setPairingModalTab(null)}
           notify={notify}
         />
       )}
@@ -971,9 +1240,14 @@ export const App: React.FC = () => {
       {showSettingsModal && (
         <SettingsModal
           safeConfig={safeConfig}
+          vaultIdentity={vaultIdentity}
           isSafeUnlocked={safeSessionKey !== null}
-          totalNotesCount={notes.length}
+          totalNotesCount={visibleNotes.length}
           totalCharsAcrossAllNotes={totalCharsAcrossAllNotes}
+          onOpenPairingModal={(tab = 'pair') => {
+            setShowSettingsModal(false);
+            setPairingModalTab(tab);
+          }}
           onChangeOrResetPin={handleChangeOrResetPinInSettings}
           onClose={() => setShowSettingsModal(false)}
         />

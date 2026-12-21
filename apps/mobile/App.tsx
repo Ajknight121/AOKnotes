@@ -19,24 +19,36 @@ import {
   SafeAreaProvider,
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
+import * as ExpoCrypto from 'expo-crypto';
 import {
   BackupTargetConfig,
+  DeviceProfile,
   Note,
   NoteSearchResult,
   SafeConfig,
+  SyncVaultContext,
   TextHighlightSegment,
+  VaultIdentity,
+  VaultMismatchError,
   advanceHlcTimestamp,
   changeOrResetSafePin,
   createBackupProvider,
+  createLocalDeviceProfile,
   createNewNote,
+  createVaultIdentity,
   decryptSafeNoteForSession,
+  deriveCloudSyncSubkey,
   encryptSafeNoteForStorage,
+  exportRawMasterKey,
+  formatKeyFingerprint,
   formatMatchCountLabel,
   formatSnoozeRemaining,
   isSearchQueryActive,
   moveNoteToSafe,
+  permanentlyDeleteNoteTombstone,
   processSnoozeAndTrashLifecycle,
   recordNoteVersionAndCompact,
+  registerSecureRandomProvider,
   removeNoteFromSafe,
   restoreDeletedNote,
   searchNote,
@@ -48,6 +60,7 @@ import {
 } from '@aoknotes/core';
 import { PhoneBiometricKeyringAdapter } from './src/security/biometricAuth';
 import { MobileVirtualizedEditor } from './src/components/MobileVirtualizedEditor';
+import { MobilePairingModal } from './src/components/MobilePairingModal';
 import { shareNoteFromPhoneToDesktop } from './src/utils/mobileExport';
 import {
   DEFAULT_MOBILE_BACKUP_TARGETS,
@@ -156,6 +169,18 @@ export default function App() {
   const [fileSyncConfig, setFileSyncConfig] = useState<MobileFileSyncConfig>(
     DEFAULT_MOBILE_FILE_SYNC_CONFIG
   );
+  const [deviceProfile, setDeviceProfile] = useState<DeviceProfile>(() =>
+    createLocalDeviceProfile(Platform.OS === 'ios' ? 'ios' : 'android', 'Mobile Phone')
+  );
+  const [vaultIdentity, setVaultIdentity] = useState<VaultIdentity>(() =>
+    createVaultIdentity(
+      createLocalDeviceProfile(Platform.OS === 'ios' ? 'ios' : 'android', 'Mobile Phone')
+    )
+  );
+  const [vaultLoaded, setVaultLoaded] = useState(false);
+  const [cloudSubkeyBase64, setCloudSubkeyBase64] = useState<string | undefined>(undefined);
+  const [pairingModalVisible, setPairingModalVisible] = useState(false);
+  const [pairingModalTab, setPairingModalTab] = useState<'join' | 'pair' | 'recovery'>('join');
   const [pcOnlineStatus, setPcOnlineStatus] = useState<{
     online: boolean;
     details?: string;
@@ -189,6 +214,37 @@ export default function App() {
     []
   );
 
+  // Register hardware CSPRNG from expo-crypto for pureCrypto.ts random bytes on iOS/Android
+  useEffect(() => {
+    registerSecureRandomProvider((length: number) => ExpoCrypto.getRandomBytes(length));
+    return () => registerSecureRandomProvider(null);
+  }, []);
+
+  const syncContext = useMemo<SyncVaultContext>(
+    () => ({
+      vaultId: vaultIdentity.vaultId,
+      vaultName: vaultIdentity.vaultName,
+      device: deviceProfile,
+      safeKeyFingerprint: safeConfig.safeKeyFingerprint,
+      cloudSubkeyBase64,
+    }),
+    [
+      vaultIdentity.vaultId,
+      vaultIdentity.vaultName,
+      deviceProfile,
+      safeConfig.safeKeyFingerprint,
+      cloudSubkeyBase64,
+    ]
+  );
+
+  const syncContextRef = useRef(syncContext);
+  syncContextRef.current = syncContext;
+
+  const updateVaultIdentity = useCallback((nextVault: VaultIdentity) => {
+    setVaultIdentity(nextVault);
+    void saveMobileMeta('vaultIdentity', nextVault);
+  }, []);
+
   // 1. Initial Load from Hybrid SQLite + `AOKnotes/` File Mirror
   useEffect(() => {
     void (async () => {
@@ -199,6 +255,9 @@ export default function App() {
       setBackupTargets(loaded.backupTargets);
       setFileSyncConfig(loaded.fileSyncConfig);
       fileSyncConfigRef.current = loaded.fileSyncConfig;
+      setDeviceProfile(loaded.deviceProfile);
+      setVaultIdentity(loaded.vaultIdentity);
+      setVaultLoaded(true);
 
       if (loaded.reconcileSummary) {
         setBannerMsg(`📂 ${loaded.reconcileSummary}`);
@@ -234,7 +293,11 @@ export default function App() {
   // 3. Watchdog for Snooze-Delete automatic restoration
   useEffect(() => {
     const timer = setInterval(() => {
-      const report = processSnoozeAndTrashLifecycle(notesRef.current, Date.now());
+      const report = processSnoozeAndTrashLifecycle(
+        notesRef.current,
+        Date.now(),
+        deviceProfile.deviceId
+      );
       if (report.changed) {
         saveAndMirrorNotes(report.notes);
         if (report.restoredFromSnooze.length > 0) {
@@ -245,10 +308,11 @@ export default function App() {
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [saveAndMirrorNotes]);
+  }, [saveAndMirrorNotes, deviceProfile.deviceId]);
 
   // 4. Automatic Background Sync with Personal PC while PC Daemon is running on Wi-Fi / LAN
   useEffect(() => {
+    if (!vaultLoaded) return;
     const pcTarget = backupTargets.find((t) => t.type === 'pc-local');
     if (!pcTarget || !pcTarget.autoSyncWhenAvailable) {
       return;
@@ -265,13 +329,32 @@ export default function App() {
         try {
           const outcome = await provider.syncDelta(
             notesRef.current,
-            pcTarget.lastSyncCursor
+            pcTarget.lastSyncCursor,
+            syncContextRef.current
           );
-          if (!cancelled && outcome.result.pulledCount > 0) {
+          if (cancelled) return;
+          if (outcome.vaultMeta) {
+            updateVaultIdentity(outcome.vaultMeta);
+            if (
+              outcome.vaultMeta.safeKeyFingerprint &&
+              syncContextRef.current.safeKeyFingerprint &&
+              outcome.vaultMeta.safeKeyFingerprint !==
+                syncContextRef.current.safeKeyFingerprint
+            ) {
+              setBannerMsg(
+                '⚠️ Safe key mismatch with Personal PC — open Settings → Device Pairing to merge or pair.'
+              );
+            }
+          }
+          if (outcome.result.pulledCount > 0) {
             saveAndMirrorNotes(outcome.mergedNotes);
           }
-        } catch {
-          // ignore transient LAN hiccup
+        } catch (err) {
+          if (!cancelled && err instanceof VaultMismatchError) {
+            setBannerMsg(
+              `⚠️ Personal PC holds a different vault (${err.daemonVaultId}). Scan QR or enter code in Settings → Device Pairing.`
+            );
+          }
         }
       }
     };
@@ -282,18 +365,28 @@ export default function App() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [backupTargets, saveAndMirrorNotes]);
+  }, [vaultLoaded, backupTargets, saveAndMirrorNotes, updateVaultIdentity]);
 
-  // 5. Decrypt Safe notes when Safe session is unlocked
+  // 5. Decrypt Safe notes & derive Cloud E2EE subkey when Safe session is unlocked
   useEffect(() => {
     if (!safeSessionKey) {
       setDecryptedSafeMap({});
+      setCloudSubkeyBase64(undefined);
       return;
     }
+    let active = true;
     void (async () => {
+      try {
+        const rawKey = await exportRawMasterKey(safeSessionKey);
+        if (active) {
+          setCloudSubkeyBase64(deriveCloudSyncSubkey(rawKey));
+        }
+      } catch {
+        // ignore subkey derivation failure
+      }
       const map: Record<string, Note> = {};
       for (const n of notes) {
-        if (n.lock.inSafe) {
+        if (n.lock.inSafe && n.status !== 'deleted') {
           try {
             map[n.id] = await decryptSafeNoteForSession(n, safeSessionKey);
           } catch {
@@ -301,8 +394,13 @@ export default function App() {
           }
         }
       }
-      setDecryptedSafeMap(map);
+      if (active) {
+        setDecryptedSafeMap(map);
+      }
     })();
+    return () => {
+      active = false;
+    };
   }, [safeSessionKey, notes]);
 
   const updateBackupTarget = (id: string, patch: Partial<BackupTargetConfig>) => {
@@ -349,7 +447,7 @@ export default function App() {
       preview: existing.lock.inSafe ? '🔒 Protected in Safe' : content.slice(0, 140),
       updatedAt: now,
       hlcTimestamp: advanceHlcTimestamp(
-        existing.deviceId || 'mobile-local',
+        deviceProfile.deviceId,
         existing.hlcTimestamp,
         now
       ),
@@ -383,10 +481,14 @@ export default function App() {
     }
 
     if (note.lock.inSafe) {
-      const unlocked = await removeNoteFromSafe(note, safeSessionKey);
+      const unlocked = await removeNoteFromSafe(
+        note,
+        safeSessionKey,
+        deviceProfile.deviceId
+      );
       saveAndMirrorNotes(notesRef.current.map((n) => (n.id === note.id ? unlocked : n)));
     } else {
-      const locked = await moveNoteToSafe(note, safeSessionKey);
+      const locked = await moveNoteToSafe(note, safeSessionKey, deviceProfile.deviceId);
       saveAndMirrorNotes(notesRef.current.map((n) => (n.id === note.id ? locked : n)));
       setEditingNoteId(null);
       setActiveTab('safe');
@@ -399,12 +501,16 @@ export default function App() {
       const provider = createBackupProvider(target);
       const outcome = await provider.syncDelta(
         notesRef.current,
-        target.lastSyncCursor
+        target.lastSyncCursor,
+        syncContextRef.current
       );
       updateBackupTarget(target.id, {
         lastSyncedAt: outcome.result.syncedAt,
         lastSyncCursor: outcome.newCursor,
       });
+      if (outcome.vaultMeta) {
+        updateVaultIdentity(outcome.vaultMeta);
+      }
       saveAndMirrorNotes(outcome.mergedNotes);
       setBannerMsg(
         `✅ Synced with ${target.displayName} (${outcome.result.pushedCount} pushed, ${outcome.result.pulledCount} pulled)`
@@ -418,6 +524,77 @@ export default function App() {
     } finally {
       setBusySyncId(null);
     }
+  };
+
+  const handleCompletePairingJoin = async (params: {
+    nextVaultIdentity: VaultIdentity;
+    nextSafeConfig?: SafeConfig;
+    nextSessionMasterKey?: CryptoKey;
+    nextNotes?: Note[];
+    pcEndpointUrl?: string;
+    lanPairingToken?: string;
+  }) => {
+    updateVaultIdentity(params.nextVaultIdentity);
+
+    if (params.nextSafeConfig) {
+      setSafeConfig(params.nextSafeConfig);
+      await saveMobileMeta('safeConfig', params.nextSafeConfig);
+    }
+    if (params.nextSessionMasterKey) {
+      setSafeSessionKey(params.nextSessionMasterKey);
+    }
+
+    const workingNotes = params.nextNotes ?? notesRef.current;
+    if (params.nextNotes) {
+      saveAndMirrorNotes(params.nextNotes);
+    }
+
+    let nextTargets = backupTargets;
+    if (params.pcEndpointUrl || params.lanPairingToken !== undefined) {
+      nextTargets = backupTargets.map((t) =>
+        t.type === 'pc-local'
+          ? {
+              ...t,
+              endpointUrl: params.pcEndpointUrl ?? t.endpointUrl,
+              pairingTokenOrApiKey:
+                params.lanPairingToken !== undefined
+                  ? params.lanPairingToken
+                  : t.pairingTokenOrApiKey,
+            }
+          : t
+      );
+      setBackupTargets(nextTargets);
+      await saveMobileMeta('backupTargets', nextTargets);
+    }
+
+    const updatedPcTarget = nextTargets.find((t) => t.type === 'pc-local');
+    if (updatedPcTarget) {
+      try {
+        const provider = createBackupProvider(updatedPcTarget);
+        const outcome = await provider.syncDelta(workingNotes, undefined, {
+          vaultId: params.nextVaultIdentity.vaultId,
+          vaultName: params.nextVaultIdentity.vaultName,
+          device: deviceProfile,
+          safeKeyFingerprint:
+            params.nextSafeConfig?.safeKeyFingerprint ??
+            params.nextVaultIdentity.safeKeyFingerprint,
+        });
+        saveAndMirrorNotes(outcome.mergedNotes);
+        if (outcome.vaultMeta) {
+          updateVaultIdentity(outcome.vaultMeta);
+        }
+        setBannerMsg(
+          `🔗 Paired with Vault ${params.nextVaultIdentity.vaultId}! Pulled ${outcome.result.pulledCount} note(s).`
+        );
+        return;
+      } catch {
+        // Offline Recovery Key import succeeded; LAN sync will catch up when PC Daemon is reachable
+      }
+    }
+
+    setBannerMsg(
+      `🔗 Linked to Vault ${params.nextVaultIdentity.vaultId} with your local phone Safe PIN!`
+    );
   };
 
   const handleRunOneTimeSnapshot = async (target: BackupTargetConfig) => {
@@ -551,14 +728,18 @@ export default function App() {
             onSnoozeDelete={(n, until) =>
               saveAndMirrorNotes(
                 notesRef.current.map((item) =>
-                  item.id === n.id ? snoozeDeleteNote(n, until) : item
+                  item.id === n.id
+                    ? snoozeDeleteNote(n, until, Date.now(), deviceProfile.deviceId)
+                    : item
                 )
               )
             }
             onSoftDelete={(n) =>
               saveAndMirrorNotes(
                 notesRef.current.map((item) =>
-                  item.id === n.id ? softDeleteNote(n) : item
+                  item.id === n.id
+                    ? softDeleteNote(n, Date.now(), deviceProfile.deviceId)
+                    : item
                 )
               )
             }
@@ -580,7 +761,7 @@ export default function App() {
                   const created = createNewNote({
                     title: 'New Note',
                     content: '',
-                    deviceId: 'mobile-local',
+                    deviceId: deviceProfile.deviceId,
                   });
                   saveAndMirrorNotes([created, ...notesRef.current]);
                   setEditingNoteId(created.id);
@@ -753,12 +934,19 @@ export default function App() {
                             );
                             setSafeConfig(config);
                             await saveMobileMeta('safeConfig', config);
+                            if (config.safeKeyFingerprint) {
+                              updateVaultIdentity({
+                                ...vaultIdentity,
+                                safeKeyFingerprint: config.safeKeyFingerprint,
+                              });
+                            }
                             setSafeSessionKey(sessionMasterKey);
                             setNewPinInput('');
                             if (pendingNoteToLock) {
                               const locked = await moveNoteToSafe(
                                 pendingNoteToLock,
-                                sessionMasterKey
+                                sessionMasterKey,
+                                deviceProfile.deviceId
                               );
                               saveAndMirrorNotes(
                                 notesRef.current.map((n) =>
@@ -931,21 +1119,43 @@ export default function App() {
                           ? `⏰ ${item.title} (${formatSnoozeRemaining(item.snoozeUntil)})`
                           : `🗑️ ${item.title}`}
                       </Text>
-                      <TouchableOpacity
-                        onPress={() =>
-                          saveAndMirrorNotes(
-                            notesRef.current.map((n) =>
-                              n.id === item.id ? restoreDeletedNote(n) : n
+                      <View style={{ flexDirection: 'row', gap: 16, marginTop: 8 }}>
+                        <TouchableOpacity
+                          onPress={() =>
+                            saveAndMirrorNotes(
+                              notesRef.current.map((n) =>
+                                n.id === item.id
+                                  ? restoreDeletedNote(n, Date.now(), deviceProfile.deviceId)
+                                  : n
+                              )
                             )
-                          )
-                        }
-                      >
-                        <Text
-                          style={{ color: '#2563eb', fontWeight: '600', marginTop: 6 }}
+                          }
                         >
-                          Restore Note Now
-                        </Text>
-                      </TouchableOpacity>
+                          <Text style={{ color: '#2563eb', fontWeight: '600' }}>
+                            Restore Note Now
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          onPress={() => {
+                            saveAndMirrorNotes(
+                              notesRef.current.map((n) =>
+                                n.id === item.id
+                                  ? permanentlyDeleteNoteTombstone(
+                                      n,
+                                      deviceProfile.deviceId,
+                                      Date.now()
+                                    )
+                                  : n
+                              )
+                            );
+                            setBannerMsg('🗑️ Permanently deleted across paired devices.');
+                          }}
+                        >
+                          <Text style={{ color: '#dc2626', fontWeight: '600' }}>
+                            Delete Forever
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
                     </View>
                   )}
                 />
@@ -956,6 +1166,43 @@ export default function App() {
                   showsVerticalScrollIndicator={false}
                   contentContainerStyle={{ paddingBottom: 24, gap: 14 }}
                 >
+                  {/* 0. Vault Identity & Zero-Knowledge Device Pairing (QR Scanner + Text Code + Recovery Key) */}
+                  <View style={styles.sectionBox}>
+                    <Text style={styles.sectionTitle}>
+                      🔗 Vault Identity &amp; Device Pairing (QR / Code)
+                    </Text>
+                    <Text style={styles.helperText}>
+                      Pair this phone with your Personal PC &amp; Web browser by scanning a QR code
+                      or entering a Pairing Code. Paired devices share one encrypted Safe key while
+                      each device keeps its own separate local Safe PIN.
+                    </Text>
+                    <Text style={styles.pathBadge}>
+                      Vault: {vaultIdentity.vaultId} • Safe Key ID:{' '}
+                      {formatKeyFingerprint(safeConfig.safeKeyFingerprint)} •{' '}
+                      {vaultIdentity.pairedDevices.length} device(s)
+                    </Text>
+                    <View style={styles.btnRow}>
+                      <TouchableOpacity
+                        style={[styles.primaryBtn, { flex: 1 }]}
+                        onPress={() => {
+                          setPairingModalTab('join');
+                          setPairingModalVisible(true);
+                        }}
+                      >
+                        <Text style={styles.primaryBtnText}>📷 Scan QR / Join Vault</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.secondaryBtn, { flex: 1 }]}
+                        onPress={() => {
+                          setPairingModalTab('pair');
+                          setPairingModalVisible(true);
+                        }}
+                      >
+                        <Text style={styles.secondaryBtnText}>Pair Another Device</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+
                   {/* 1. Local Device File Sync & Mirroring (Defaults to AOKnotes folder, both .aok.json & .md) */}
                   <View style={styles.sectionBox}>
                     <Text style={styles.sectionTitle}>
@@ -1216,9 +1463,15 @@ export default function App() {
                     ))}
                   </View>
 
-                  {/* 4. Safe PIN Reset */}
+                  {/* 4. Local Phone Safe PIN Reset */}
                   <View style={styles.sectionBox}>
-                    <Text style={styles.sectionTitle}>🔒 Reset or Change Safe PIN</Text>
+                    <Text style={styles.sectionTitle}>
+                      🔒 Local Phone Safe PIN (This Device Only)
+                    </Text>
+                    <Text style={styles.helperText}>
+                      Changing your Safe PIN here only affects this phone—your computer&apos;s PIN
+                      stays independent.
+                    </Text>
                     <TextInput
                       style={styles.input}
                       secureTextEntry
@@ -1289,6 +1542,21 @@ export default function App() {
                 </TouchableOpacity>
               ))}
             </View>
+            <MobilePairingModal
+              visible={pairingModalVisible}
+              initialTab={pairingModalTab}
+              vaultIdentity={vaultIdentity}
+              deviceProfile={deviceProfile}
+              pcTarget={pcTarget}
+              safeConfig={safeConfig}
+              safeSessionKey={safeSessionKey}
+              notes={notes}
+              folderName={fileSyncConfig.folderName}
+              biometricAdapter={biometricAdapter}
+              onCompletePairingJoin={handleCompletePairingJoin}
+              onClose={() => setPairingModalVisible(false)}
+              onNotify={(msg) => setBannerMsg(msg)}
+            />
           </View>
         )}
       </GlobalAppSafeShell>
