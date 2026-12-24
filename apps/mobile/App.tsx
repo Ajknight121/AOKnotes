@@ -4,6 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import {
   AppState,
   AppStateStatus,
+  BackHandler,
   FlatList,
   Platform,
   StatusBar as RNStatusBar,
@@ -711,6 +712,60 @@ export default function App() {
   const activeNote = editingNoteId
     ? decryptedSafeMap[editingNoteId] ?? notes.find((n) => n.id === editingNoteId) ?? null
     : null;
+
+  const backNavStateRef = useRef({
+    editingNoteId,
+    pairingModalVisible,
+    activeTab,
+    searchQuery,
+  });
+  backNavStateRef.current = {
+    editingNoteId,
+    pairingModalVisible,
+    activeTab,
+    searchQuery,
+  };
+
+  // Register Android hardware / gesture back listener once on mount so child screens
+  // (like MobileVirtualizedEditor) always stay ahead of it in BackHandler's LIFO stack.
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      const state = backNavStateRef.current;
+
+      if (state.editingNoteId) {
+        setEditingNoteId(null);
+        return true;
+      }
+
+      if (state.pairingModalVisible) {
+        setPairingModalVisible(false);
+        return true;
+      }
+
+      if (state.activeTab !== 'notes') {
+        setActiveTab('notes');
+        return true;
+      }
+
+      if (state.searchQuery.length > 0) {
+        setSearchQuery('');
+        searchInputRef.current?.blur();
+        return true;
+      }
+
+      if (searchInputRef.current?.isFocused()) {
+        searchInputRef.current.blur();
+        return true;
+      }
+
+      // Already on the root Notes screen: consume Back instead of exiting Expo Go's dev server
+      return true;
+    });
+
+    return () => subscription.remove();
+  }, []);
 
   return (
     <SafeAreaProvider>

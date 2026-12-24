@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AppState,
   AppStateStatus,
+  BackHandler,
   FlatList,
+  Platform,
   StyleSheet,
   Text,
   TextInput,
@@ -63,6 +65,7 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
   const [showSearchBar, setShowSearchBar] = useState(() =>
     isSearchQueryActive(initialSearchQuery)
   );
+  const [openedFindManually, setOpenedFindManually] = useState(false);
   const [editorSearchQuery, setEditorSearchQuery] = useState(initialSearchQuery);
   const [editorCaseSensitive, setEditorCaseSensitive] = useState(initialSearchCaseSensitive);
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
@@ -111,6 +114,24 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
       controller?.flushNow();
     };
   }, []);
+
+  // Handle Android hardware / gesture back inside the editor so it never exits Expo Go
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (showSearchBar && openedFindManually) {
+        setShowSearchBar(false);
+        setOpenedFindManually(false);
+        setIsHighlightView(false);
+        setEditorSearchQuery('');
+        return true;
+      }
+      autosaveRef.current?.flushNow();
+      onClose();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [showSearchBar, openedFindManually, onClose]);
 
   const stats = useMemo(() => computeDocumentStats(content), [content]);
 
@@ -380,8 +401,10 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
               setShowSearchBar((prev) => {
                 const next = !prev;
                 if (next) {
+                  setOpenedFindManually(true);
                   setTimeout(() => editorSearchInputRef.current?.focus(), 40);
                 } else {
+                  setOpenedFindManually(false);
                   setIsHighlightView(false);
                   setEditorSearchQuery('');
                 }
@@ -532,6 +555,7 @@ export const MobileVirtualizedEditor: React.FC<MobileVirtualizedEditorProps> = (
                 style={styles.navChip}
                 onPress={() => {
                   setShowSearchBar(false);
+                  setOpenedFindManually(false);
                   setIsHighlightView(false);
                   setEditorSearchQuery('');
                 }}

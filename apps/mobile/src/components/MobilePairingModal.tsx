@@ -471,8 +471,21 @@ export const MobilePairingModal: React.FC<MobilePairingModalProps> = ({
     }
   };
 
+  const handleModalBack = () => {
+    if (showScanner) {
+      setShowScanner(false);
+      return;
+    }
+    if (pendingJoin) {
+      setPendingJoin(null);
+      setJoinError(null);
+      return;
+    }
+    onClose();
+  };
+
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={handleModalBack}>
       <View style={styles.modalShell}>
         <View style={styles.modalHeader}>
           <View style={{ flex: 1 }}>
